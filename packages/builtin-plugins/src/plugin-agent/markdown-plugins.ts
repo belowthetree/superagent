@@ -86,7 +86,7 @@ function isAsciiDigit(ch: string | undefined): boolean {
   return ch !== undefined && ch >= '0' && ch <= '9'
 }
 
-function matchFenceOpenLine(
+export function matchFenceOpenLine(
   line: string
 ): { prefix: string; char: '`' | '~'; count: number } | null {
   const m = /^((?:[ \t]*>[ \t]?)*[ \t]{0,3})(`{3,}|~{3,})([^\n]*)$/.exec(line)
@@ -101,7 +101,7 @@ function matchFenceOpenLine(
   }
 }
 
-function isFenceCloseLine(line: string, char: '`' | '~', count: number): boolean {
+export function isFenceCloseLine(line: string, char: '`' | '~', count: number): boolean {
   const len = line.length
   let i = 0
   // 允许零个或多个前导引用前缀 `[ \t]*>[ \t]?`
@@ -1130,4 +1130,162 @@ export function rehypeLinkBareFileRefs() {
     }
   }
   return (tree: HastNodeLike) => walk(tree)
+}
+
+const MAX_HAST_CACHE_ENTRIES = 160
+const MAX_HAST_CACHE_TOTAL_CHARS = 512_000
+const MAX_HAST_CACHE_DOC_CHARS = 32_768
+
+interface HastCacheEntry {
+  tree: HastNodeLike
+  chars: number
+}
+
+const markdownHastCache = new Map<string, HastCacheEntry>()
+let markdownHastCacheTotalChars = 0
+let markdownHastCacheHits = 0
+let markdownHastCacheMisses = 0
+
+export function getMarkdownHastCacheStats(): {
+  entries: number
+  totalChars: number
+  hits: number
+  misses: number
+} {
+  return {
+    entries: markdownHastCache.size,
+    totalChars: markdownHastCacheTotalChars,
+    hits: markdownHastCacheHits,
+    misses: markdownHastCacheMisses,
+  }
+}
+
+export function clearMarkdownHastCache(): void {
+  markdownHastCache.clear()
+  markdownHastCacheTotalChars = 0
+  markdownHastCacheHits = 0
+  markdownHastCacheMisses = 0
+}
+
+function clonePropertyValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length)
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = clonePropertyValue(value[i])
+    }
+    return out
+  }
+  if (value !== null && typeof value === 'object') {
+    const src = value as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(src)) {
+      out[key] = clonePropertyValue(src[key])
+    }
+    return out
+  }
+  return value
+}
+
+function cloneHastTree<T extends HastNodeLike>(node: T): T {
+  const copy = { ...node }
+  if (node.properties) {
+    copy.properties = clonePropertyValue(node.properties) as Record<string, unknown>
+  }
+  if (Array.isArray(node.children)) {
+    const children = new Array<HastNodeLike>(node.children.length)
+    for (let i = 0; i < node.children.length; i += 1) {
+      children[i] = cloneHastTree(node.children[i])
+    }
+    copy.children = children
+  }
+  return copy
+}
+
+function isCacheableMarkdownDoc(doc: string): boolean {
+  return doc.length > 0 && doc.length <= MAX_HAST_CACHE_DOC_CHARS && !doc.includes('[^')
+}
+
+function setHastCacheEntry(key: string, tree: HastNodeLike, chars: number): void {
+  const prev = markdownHastCache.get(key)
+  if (prev) {
+    markdownHastCache.delete(key)
+    markdownHastCacheTotalChars -= prev.chars
+  }
+  if (chars > MAX_HAST_CACHE_TOTAL_CHARS) return
+  while (
+    markdownHastCache.size > 0 &&
+    (markdownHastCache.size >= MAX_HAST_CACHE_ENTRIES ||
+      markdownHastCacheTotalChars + chars > MAX_HAST_CACHE_TOTAL_CHARS)
+  ) {
+    const oldestKey = markdownHastCache.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = markdownHastCache.get(oldestKey)
+    markdownHastCache.delete(oldestKey)
+    if (oldest) markdownHastCacheTotalChars -= oldest.chars
+  }
+  markdownHastCache.set(key, { tree: cloneHastTree(tree), chars })
+  markdownHastCacheTotalChars += chars
+}
+
+/**
+ * Creates a paired remark/rehype plugin tuple backed by a bounded HAST LRU cache.
+ * Both cache store and lookup deep-clone `properties` / `children` so `react-markdown`'s
+ * in-place `urlTransform` mutation never contaminates cached trees across components.
+ */
+export function createHastCachePlugins(modeKey: string): {
+  remarkCacheLookup: () => (tree: unknown, file: { data: Record<string, unknown> }) => unknown
+  rehypeCacheStore: () => (
+    tree: HastNodeLike,
+    file: { value?: unknown; data: Record<string, unknown> }
+  ) => HastNodeLike
+} {
+  function remarkCacheLookup(this: {
+    parser?: (doc: string, file: { value?: unknown; data: Record<string, unknown> }) => unknown
+  }) {
+    const proc = this
+    const origParser = proc.parser
+    if (typeof origParser === 'function') {
+      proc.parser = (doc: string, file: { value?: unknown; data: Record<string, unknown> }) => {
+        if (isCacheableMarkdownDoc(doc)) {
+          const key = `${modeKey}\0${doc}`
+          const hit = markdownHastCache.get(key)
+          if (hit) {
+            markdownHastCache.delete(key)
+            markdownHastCache.set(key, hit)
+            markdownHastCacheHits += 1
+            file.data.__saCachedHast = cloneHastTree(hit.tree)
+            return { type: 'root', children: [] }
+          }
+          markdownHastCacheMisses += 1
+        }
+        return origParser.call(proc, doc, file)
+      }
+    }
+    return (tree: unknown, file: { data: Record<string, unknown> }) => {
+      if (file.data.__saCachedHast) {
+        return { type: 'root', children: [] }
+      }
+      return tree
+    }
+  }
+
+  function rehypeCacheStore() {
+    return (tree: HastNodeLike, file: { value?: unknown; data: Record<string, unknown> }) => {
+      const cached = file.data.__saCachedHast as HastNodeLike | undefined
+      if (cached) {
+        delete file.data.__saCachedHast
+        return cached
+      }
+      const doc = typeof file.value === 'string' ? file.value : String(file.value ?? '')
+      if (isCacheableMarkdownDoc(doc)) {
+        setHastCacheEntry(`${modeKey}\0${doc}`, tree, doc.length)
+      }
+      return tree
+    }
+  }
+
+  return {
+    remarkCacheLookup,
+    rehypeCacheStore,
+  }
 }

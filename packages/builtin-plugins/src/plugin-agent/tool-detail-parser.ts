@@ -210,6 +210,249 @@ export function buildLineDiff(originalText: string, updatedText: string): DiffLi
   return [...leadRows, ...changedRows, ...trailRows]
 }
 
+export const LARGE_EDIT_SNAPSHOT_THRESHOLD_CHARS = 16_384
+
+function computeUniqueLineAnchors(
+  a: readonly string[],
+  b: readonly string[]
+): Array<{ ai: number; bi: number }> {
+  const countA = new Map<string, number>()
+  const indexA = new Map<string, number>()
+  for (let i = 0; i < a.length; i += 1) {
+    const line = a[i]
+    const nextCount = (countA.get(line) ?? 0) + 1
+    countA.set(line, nextCount)
+    if (nextCount === 1) indexA.set(line, i)
+  }
+
+  const countB = new Map<string, number>()
+  const indexB = new Map<string, number>()
+  for (let j = 0; j < b.length; j += 1) {
+    const line = b[j]
+    const nextCount = (countB.get(line) ?? 0) + 1
+    countB.set(line, nextCount)
+    if (nextCount === 1) indexB.set(line, j)
+  }
+
+  const pairs: Array<{ ai: number; bi: number }> = []
+  for (let i = 0; i < a.length; i += 1) {
+    const line = a[i]
+    if (countA.get(line) === 1 && countB.get(line) === 1) {
+      pairs.push({ ai: indexA.get(line)!, bi: indexB.get(line)! })
+    }
+  }
+  if (pairs.length <= 1) return pairs
+
+  // O(K log K) Longest Increasing Subsequence on bi
+  const tails: number[] = []
+  const tailIndices: number[] = []
+  const prevIdx = new Int32Array(pairs.length).fill(-1)
+
+  for (let k = 0; k < pairs.length; k += 1) {
+    const val = pairs[k].bi
+    let lo = 0
+    let hi = tails.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (tails[mid] < val) lo = mid + 1
+      else hi = mid
+    }
+    if (lo > 0) prevIdx[k] = tailIndices[lo - 1]
+    if (lo === tails.length) {
+      tails.push(val)
+      tailIndices.push(k)
+    } else {
+      tails[lo] = val
+      tailIndices[lo] = k
+    }
+  }
+
+  const lis: Array<{ ai: number; bi: number }> = []
+  let cur = tailIndices[tailIndices.length - 1]
+  while (cur >= 0) {
+    lis.push(pairs[cur])
+    cur = prevIdx[cur]
+  }
+  lis.reverse()
+  return lis
+}
+
+function computeSegmentedDiffOps(
+  a: readonly string[],
+  b: readonly string[],
+  maxCells = 65_536
+): DiffOp<string>[] {
+  if (a.length === 0 && b.length === 0) return []
+  if (a.length === 0) return b.map((value) => ({ type: 'add', value }))
+  if (b.length === 0) return a.map((value) => ({ type: 'remove', value }))
+  const direct = computeLcsDiff(a, b, maxCells)
+  if (direct) return direct
+
+  const anchors = computeUniqueLineAnchors(a, b)
+  if (anchors.length === 0) {
+    return [
+      ...a.map((value): DiffOp<string> => ({ type: 'remove', value })),
+      ...b.map((value): DiffOp<string> => ({ type: 'add', value })),
+    ]
+  }
+
+  const ops: DiffOp<string>[] = []
+  let prevA = 0
+  let prevB = 0
+  const pushGap = (endA: number, endB: number) => {
+    if (prevA === endA && prevB === endB) return
+    const subA = a.slice(prevA, endA)
+    const subB = b.slice(prevB, endB)
+    const subOps = computeLcsDiff(subA, subB, maxCells)
+    if (subOps) {
+      ops.push(...subOps)
+    } else {
+      for (const value of subA) ops.push({ type: 'remove', value })
+      for (const value of subB) ops.push({ type: 'add', value })
+    }
+  }
+
+  for (const anchor of anchors) {
+    pushGap(anchor.ai, anchor.bi)
+    ops.push({ type: 'equal', value: a[anchor.ai] })
+    prevA = anchor.ai + 1
+    prevB = anchor.bi + 1
+  }
+  pushGap(a.length, b.length)
+  return ops
+}
+
+export function buildCompactEditUnifiedDiff(
+  before: string,
+  after: string,
+  filePath?: string,
+  contextLines = CONTEXT_LINES
+): string {
+  if (before === after) return ''
+  const origLines = splitLines(before)
+  const nextLines = splitLines(after)
+
+  let prefix = 0
+  let origEnd = origLines.length
+  let nextEnd = nextLines.length
+  while (prefix < origEnd && prefix < nextEnd && origLines[prefix] === nextLines[prefix]) {
+    prefix += 1
+  }
+  while (
+    origEnd > prefix &&
+    nextEnd > prefix &&
+    origLines[origEnd - 1] === nextLines[nextEnd - 1]
+  ) {
+    origEnd -= 1
+    nextEnd -= 1
+  }
+
+  const midOrig = origLines.slice(prefix, origEnd)
+  const midNext = nextLines.slice(prefix, nextEnd)
+  if (midOrig.length === 0 && midNext.length === 0) return ''
+
+  const leadStart = Math.max(0, prefix - contextLines)
+  const lead = origLines.slice(leadStart, prefix)
+  const trail = origLines.slice(origEnd, Math.min(origLines.length, origEnd + contextLines))
+  const midOps = computeSegmentedDiffOps(midOrig, midNext, 65_536)
+
+  interface NumberedOp {
+    type: 'equal' | 'add' | 'remove'
+    value: string
+    oldNo: number
+    newNo: number
+  }
+  const stream: NumberedOp[] = []
+  let oldNo = leadStart + 1
+  let newNo = leadStart + 1
+  for (const value of lead) {
+    stream.push({ type: 'equal', value, oldNo, newNo })
+    oldNo += 1
+    newNo += 1
+  }
+  for (const op of midOps) {
+    stream.push({ type: op.type, value: op.value, oldNo, newNo })
+    if (op.type !== 'add') oldNo += 1
+    if (op.type !== 'remove') newNo += 1
+  }
+  for (const value of trail) {
+    stream.push({ type: 'equal', value, oldNo, newNo })
+    oldNo += 1
+    newNo += 1
+  }
+
+  const windows: Array<[number, number]> = []
+  for (let i = 0; i < stream.length; i += 1) {
+    if (stream[i].type === 'equal') continue
+    const winStart = Math.max(0, i - contextLines)
+    const winEnd = Math.min(stream.length, i + 1 + contextLines)
+    const last = windows[windows.length - 1]
+    if (last && winStart <= last[1]) {
+      last[1] = Math.max(last[1], winEnd)
+    } else {
+      windows.push([winStart, winEnd])
+    }
+  }
+  if (windows.length === 0) return ''
+
+  const safePath = (filePath || 'file').replace(/[\r\n]/g, '') || 'file'
+  const out: string[] = [`--- a/${safePath}`, `+++ b/${safePath}`]
+  for (const [start, end] of windows) {
+    let oldCount = 0
+    let newCount = 0
+    for (let i = start; i < end; i += 1) {
+      const t = stream[i].type
+      if (t !== 'add') oldCount += 1
+      if (t !== 'remove') newCount += 1
+    }
+    const oldStart = stream[start].oldNo
+    const newStart = stream[start].newNo
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`)
+    for (let i = start; i < end; i += 1) {
+      const op = stream[i]
+      const ch = op.type === 'add' ? '+' : op.type === 'remove' ? '-' : ' '
+      out.push(`${ch}${op.value}`)
+    }
+  }
+  return out.join('\n')
+}
+
+export function compactLargeEditDetail(
+  detail: AgentToolDetail | undefined
+): AgentToolDetail | undefined {
+  if (!detail || detail.type !== 'edit' || detail.unifiedDiff !== undefined) {
+    return detail
+  }
+  if (typeof detail.oldString !== 'string' || typeof detail.newString !== 'string') {
+    return detail
+  }
+  const origLen = detail.oldString.length + detail.newString.length
+  if (origLen <= LARGE_EDIT_SNAPSHOT_THRESHOLD_CHARS) {
+    return detail
+  }
+  if (detail.oldString === detail.newString) {
+    return {
+      type: 'edit',
+      ...(detail.filePath ? { filePath: detail.filePath } : {}),
+      oldString: '',
+      newString: '',
+    }
+  }
+  const unifiedDiff = buildCompactEditUnifiedDiff(
+    detail.oldString,
+    detail.newString,
+    detail.filePath
+  )
+  if (unifiedDiff.length > 0 && unifiedDiff.length + 128 < origLen) {
+    return {
+      type: 'edit',
+      ...(detail.filePath ? { filePath: detail.filePath } : {}),
+      unifiedDiff,
+    }
+  }
+  return detail
+}
+
 export function parseUnifiedDiff(diffText?: string): DiffLine[] {
   if (!diffText) return []
   const lines = splitLines(diffText)
@@ -429,13 +672,13 @@ export function buildToolCallDetail(input: {
   // ACP structured diff content always takes priority
   const acpDiff = extractAcpDiffFromContent(input.content)
   if (acpDiff) {
-    return {
+    return compactLargeEditDetail({
       type: 'edit',
       filePath: acpDiff.filePath ?? locPath ?? readStr(argsRec, ['filePath', 'file_path', 'path', 'file']),
       oldString: acpDiff.oldString,
       newString: acpDiff.newString,
       unifiedDiff: acpDiff.unifiedDiff,
-    }
+    })
   }
 
   // Explicit diff/edit fields in args
@@ -450,13 +693,13 @@ export function buildToolCallDetail(input: {
     (oldString !== undefined && newString !== undefined)
   ) {
     if (unifiedDiff !== undefined || oldString !== undefined || newString !== undefined) {
-      return {
+      return compactLargeEditDetail({
         type: 'edit',
         filePath,
         oldString,
         newString,
         unifiedDiff,
-      }
+      })
     }
     const writeContent = readStr(argsRec, ['content', 'text'])
     if (writeContent !== undefined) {

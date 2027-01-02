@@ -49,7 +49,7 @@ import {
   type ReplaceAgentTabResult,
   type RestoreAgentTabResult,
 } from '@superagent/shared'
-import { buildToolCallDetail } from './tool-detail-parser'
+import { buildToolCallDetail, compactLargeEditDetail } from './tool-detail-parser'
 import { computeConversationEntryRanges, formatToolCallDisplay } from './conversation-model'
 
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/
@@ -490,6 +490,36 @@ function canRebuildToolDetail(tc: AgentToolCallRecord): boolean {
   return tc.source === 'builtin' || tc.source === 'mcp'
 }
 
+function isEmptyArgsRecord(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value as Record<string, unknown>).length === 0
+  )
+}
+
+function canRebuildAcpReadDetail(tc: AgentToolCallRecord): boolean {
+  if (tc.source !== 'acp' || tc.status !== 'ok' || tc.detail?.type !== 'read') return false
+  if (typeof tc.result !== 'string' || tc.result.length === 0) return false
+  if (tc.detail.content !== tc.result) return false
+  const rebuilt = buildToolCallDetail({
+    name: tc.name,
+    kind: tc.kind,
+    args: tc.args,
+    result: tc.result,
+    locations: tc.locations,
+  })
+  return Boolean(
+    rebuilt &&
+      rebuilt.type === 'read' &&
+      rebuilt.filePath === tc.detail.filePath &&
+      rebuilt.content === tc.detail.content &&
+      rebuilt.offset === tc.detail.offset &&
+      rebuilt.limit === tc.detail.limit
+  )
+}
+
 /**
  * 落盘瘦身视图：消除单条工具调用在 `msg.toolCalls`、`msg.blocks[].toolCall` 与 `role: 'tool'`
  * 消息之间 3～5 倍的重复 `result` / `detail` 字段，不修改内存对象引用。
@@ -515,15 +545,20 @@ function serializeSessionForDisk(detail: AgentSessionDetail): string {
         if (blk.kind !== 'tool-call') return blk
         const tc = blk.toolCall
         blockToolIds.add(tc.id)
-        const omitDetail = tc.detail !== undefined && canRebuildToolDetail(tc)
+        const compactedDetail = compactLargeEditDetail(tc.detail)
+        const omitDetail =
+          compactedDetail !== undefined &&
+          (canRebuildToolDetail(tc) || canRebuildAcpReadDetail(tc))
+        const detailCompacted = !omitDetail && compactedDetail !== tc.detail
         const omitResult =
           tc.status === 'ok' &&
           typeof tc.result === 'string' &&
           toolContentByCallId.get(tc.id) === tc.result
-        if (!omitDetail && !omitResult) return blk
+        if (!omitDetail && !detailCompacted && !omitResult) return blk
         blocksChanged = true
         const slimTc: AgentToolCallRecord = { ...tc }
         if (omitDetail) delete slimTc.detail
+        else if (detailCompacted) slimTc.detail = compactedDetail
         if (omitResult) delete slimTc.result
         return { ...blk, toolCall: slimTc }
       })
@@ -537,16 +572,23 @@ function serializeSessionForDisk(detail: AgentSessionDetail): string {
       let tcChanged = false
       const nextCalls = msg.toolCalls.map((tc) => {
         const inBlocks = blockToolIds.has(tc.id)
-        const omitDetail = tc.detail !== undefined && (inBlocks || canRebuildToolDetail(tc))
+        const compactedDetail = inBlocks ? undefined : compactLargeEditDetail(tc.detail)
+        const omitDetail =
+          tc.detail !== undefined &&
+          (inBlocks || canRebuildToolDetail(tc) || canRebuildAcpReadDetail(tc))
+        const detailCompacted = !inBlocks && !omitDetail && compactedDetail !== tc.detail
         const omitResult =
           tc.status === 'ok' &&
           tc.result !== undefined &&
           (inBlocks || (typeof tc.result === 'string' && toolContentByCallId.get(tc.id) === tc.result))
-        if (!omitDetail && !omitResult) return tc
+        const omitArgs = inBlocks && !isEmptyArgsRecord(tc.args)
+        if (!omitDetail && !detailCompacted && !omitResult && !omitArgs) return tc
         tcChanged = true
         const slimTc: AgentToolCallRecord = { ...tc }
         if (omitDetail) delete slimTc.detail
+        else if (detailCompacted) slimTc.detail = compactedDetail
         if (omitResult) delete slimTc.result
+        if (omitArgs) slimTc.args = {}
         return slimTc
       })
       if (tcChanged) {
@@ -592,12 +634,15 @@ function hydrateSessionFromDisk(detail: AgentSessionDetail): AgentSessionDetail 
         if (tc.result === undefined && tc.status === 'ok' && toolContentByCallId.has(tc.id)) {
           tc.result = toolContentByCallId.get(tc.id)
         }
-        if (tc.detail === undefined && canRebuildToolDetail(tc)) {
+        if (tc.detail !== undefined) {
+          tc.detail = compactLargeEditDetail(tc.detail)
+        } else if (canRebuildToolDetail(tc) || tc.source === 'acp') {
           const rebuilt = buildToolCallDetail({
             name: tc.name,
             kind: tc.kind,
             args: tc.args,
             result: tc.status === 'ok' ? tc.result : undefined,
+            locations: tc.locations,
           })
           if (rebuilt) tc.detail = rebuilt
         }
@@ -614,17 +659,25 @@ function hydrateSessionFromDisk(detail: AgentSessionDetail): AgentSessionDetail 
           }
           if (tc.detail === undefined && fromBlock.detail !== undefined) {
             tc.detail = fromBlock.detail
+          } else if (tc.detail !== undefined) {
+            tc.detail = compactLargeEditDetail(tc.detail)
+          }
+          if (isEmptyArgsRecord(tc.args) && !isEmptyArgsRecord(fromBlock.args)) {
+            tc.args = fromBlock.args
           }
         } else {
           if (tc.result === undefined && tc.status === 'ok' && toolContentByCallId.has(tc.id)) {
             tc.result = toolContentByCallId.get(tc.id)
           }
-          if (tc.detail === undefined && canRebuildToolDetail(tc)) {
+          if (tc.detail !== undefined) {
+            tc.detail = compactLargeEditDetail(tc.detail)
+          } else if (canRebuildToolDetail(tc) || tc.source === 'acp') {
             const rebuilt = buildToolCallDetail({
               name: tc.name,
               kind: tc.kind,
               args: tc.args,
               result: tc.status === 'ok' ? tc.result : undefined,
+              locations: tc.locations,
             })
             if (rebuilt) tc.detail = rebuilt
           }

@@ -284,6 +284,20 @@ function areWorkspacesEqual(a: AgentWorkspace[], b: AgentWorkspace[]): boolean {
   return true
 }
 
+function areTurnActionEntriesEqual(
+  a: AgentSessionActionsState['turns'][string] | undefined,
+  b: AgentSessionActionsState['turns'][string] | undefined
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.canFork === b.canFork &&
+    a.canRewind === b.canRewind &&
+    a.forkCursorId === b.forkCursorId &&
+    a.rewindCursorId === b.rewindCursorId
+  )
+}
+
 function areSessionActionsEqual(
   a: AgentSessionActionsState | null,
   b: AgentSessionActionsState | null
@@ -303,13 +317,38 @@ function areSessionActionsEqual(
   if (keysA.length !== keysB.length) return false
   for (let i = 0; i < keysA.length; i += 1) {
     const k = keysA[i]
-    const ta = a.turns[k]
-    const tb = b.turns[k]
-    if (!tb || ta.canFork !== tb.canFork || ta.canRewind !== tb.canRewind) {
+    if (!areTurnActionEntriesEqual(a.turns[k], b.turns[k])) {
       return false
     }
   }
   return true
+}
+
+export function stabilizeSessionActionsState(
+  prev: AgentSessionActionsState | null,
+  next: AgentSessionActionsState | null
+): AgentSessionActionsState | null {
+  if (areSessionActionsEqual(prev, next)) return prev
+  if (!prev || !next || prev.sessionId !== next.sessionId) return next
+  let reusedCount = 0
+  const stabilizedTurns: AgentSessionActionsState['turns'] = {}
+  const nextKeys = Object.keys(next.turns)
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const k = nextKeys[i]
+    const prevTurn = prev.turns[k]
+    const nextTurn = next.turns[k]
+    if (prevTurn && areTurnActionEntriesEqual(prevTurn, nextTurn)) {
+      stabilizedTurns[k] = prevTurn
+      reusedCount += 1
+    } else {
+      stabilizedTurns[k] = nextTurn
+    }
+  }
+  if (reusedCount === 0) return next
+  return {
+    ...next,
+    turns: stabilizedTurns,
+  }
 }
 
 function isDraftRicher(
@@ -505,8 +544,11 @@ export function resolveAgentStatusDraftSyncAction(params: {
   ) {
     return 'none'
   }
+  if (pendingFinishedRunId === draft.runId) {
+    return 'none'
+  }
   if (!active) {
-    return pendingFinishedRunId === draft.runId ? 'none' : 'defer'
+    return 'defer'
   }
   return 'load'
 }
@@ -916,7 +958,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         .catch(() => null)
       if (activeSessionIdRef.current === sessionId) {
         const resolved = next ?? null
-        setSessionActionsState((prev) => (areSessionActionsEqual(prev, resolved) ? prev : resolved))
+        setSessionActionsState((prev) => stabilizeSessionActionsState(prev, resolved))
       }
     },
     [rpc]
@@ -2342,7 +2384,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }),
       rpc.on<AgentSessionActionsState>('agent:session-actions-updated', (st) => {
         if (st && st.sessionId === activeSessionIdRef.current) {
-          setSessionActionsState((prev) => (areSessionActionsEqual(prev, st) ? prev : st))
+          setSessionActionsState((prev) => stabilizeSessionActionsState(prev, st))
         }
       }),
       rpc.on<AgentEvent>('agent:event', (ev) => {
@@ -2407,6 +2449,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         switch (ev.type) {
           case 'run-start': {
             runStartSeqRef.current += 1
+            deferredSyncOnActivateRef.current.pendingFinishedRunId = null
             const nextRunDraft: StreamingDraft = {
               runId: ev.runId,
               sessionId: ev.sessionId,
@@ -2423,7 +2466,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               draftRef.current = nextRunDraft
               pendingUserMessageRef.current = null
               deferredSyncOnActivateRef.current.sessionId = ev.sessionId
-              deferredSyncOnActivateRef.current.pendingFinishedRunId = null
               break
             }
             setErrorBanner(null)
@@ -2497,7 +2539,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             flushDraftImmediate(nextDraft)
             break
           }
-          case 'run-done':
+          case 'run-done': {
             if (!activePropRef.current) {
               if (draftRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
                 cancelAnimationFrame(draftRafRef.current)
@@ -2509,14 +2551,29 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               deferredSyncOnActivateRef.current.pendingFinishedRunId = ev.runId
               break
             }
+            deferredSyncOnActivateRef.current.pendingFinishedRunId = ev.runId
+            const expectedSeq = loadSessionSeqRef.current + 1
             void loadSession(ev.sessionId).finally(() => {
-              if (pendingDraftRef.current && pendingDraftRef.current.runId === ev.runId) {
+              if (
+                activePropRef.current &&
+                deferredSyncOnActivateRef.current.pendingFinishedRunId === ev.runId
+              ) {
+                deferredSyncOnActivateRef.current.pendingFinishedRunId = null
+              }
+              if (
+                loadSessionSeqRef.current === expectedSeq &&
+                pendingDraftRef.current &&
+                pendingDraftRef.current.runId === ev.runId
+              ) {
                 flushDraftImmediate(null)
               }
             })
             void refreshSessions()
-            void refreshSessionActionsState(ev.sessionId)
+            if (ev.runtimeId !== 'builtin') {
+              void refreshSessionActionsState(ev.sessionId)
+            }
             break
+          }
           case 'run-error':
             if (!activePropRef.current) {
               if (draftRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -2536,9 +2593,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             }
             setPendingUserMessage(null)
             setErrorBanner({ message: ev.error, fallbackRuntimeId: ev.fallbackRuntimeId })
-            void loadSession(ev.sessionId)
+            deferredSyncOnActivateRef.current.pendingFinishedRunId = ev.runId
+            void loadSession(ev.sessionId).finally(() => {
+              if (
+                activePropRef.current &&
+                deferredSyncOnActivateRef.current.pendingFinishedRunId === ev.runId
+              ) {
+                deferredSyncOnActivateRef.current.pendingFinishedRunId = null
+              }
+            })
             void refreshSessions()
-            void refreshSessionActionsState(ev.sessionId)
+            if (ev.runtimeId !== 'builtin') {
+              void refreshSessionActionsState(ev.sessionId)
+            }
             break
           case 'run-cancelled':
             if (pendingDraftRef.current && pendingDraftRef.current.runId !== ev.runId) {
@@ -2556,9 +2623,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               break
             }
             flushDraftImmediate(null)
-            void loadSession(ev.sessionId)
+            deferredSyncOnActivateRef.current.pendingFinishedRunId = ev.runId
+            void loadSession(ev.sessionId).finally(() => {
+              if (
+                activePropRef.current &&
+                deferredSyncOnActivateRef.current.pendingFinishedRunId === ev.runId
+              ) {
+                deferredSyncOnActivateRef.current.pendingFinishedRunId = null
+              }
+            })
             void refreshSessions()
-            void refreshSessionActionsState(ev.sessionId)
+            if (ev.runtimeId !== 'builtin') {
+              void refreshSessionActionsState(ev.sessionId)
+            }
             break
           default:
             break

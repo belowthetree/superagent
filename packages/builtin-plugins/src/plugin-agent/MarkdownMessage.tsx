@@ -28,8 +28,11 @@ import {
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
 import {
+  createHastCachePlugins,
+  isFenceCloseLine,
   isSafeMarkdownImageUrl,
   isSafeMarkdownLinkUrl,
+  matchFenceOpenLine,
   parseMarkdownBlocks,
   preprocessMarkdown,
   rehypeAnnotateCodeNodes,
@@ -83,12 +86,52 @@ function formatFileTargetLabel(target: ChatFileLinkTarget): string {
   return target.filePath
 }
 
-const REMARK_PLUGINS: PluggableList = [
+type UnifiedTransformer = (tree: unknown, file: unknown) => unknown
+
+const katexTransformer = (
+  rehypeKatex as unknown as (opts: Record<string, unknown>) => UnifiedTransformer
+)({
+  strict: false,
+  throwOnError: false,
+  errorColor: 'var(--desk-danger)',
+})
+
+const highlightTransformer = (
+  rehypeHighlight as unknown as (opts: Record<string, unknown>) => UnifiedTransformer
+)({
+  languages: lowlightCommon,
+  detect: false,
+  ignoreMissing: true,
+  aliases: {
+    json: ['jsonc', 'json5'],
+    xml: ['svelte', 'astro'],
+    markdown: ['mdx'],
+  },
+})
+
+const singletonKatexPlugin = () => katexTransformer
+const singletonHighlightPlugin = () => highlightTransformer
+
+const blockPlainCache = createHastCachePlugins('block-plain')
+const blockFileRefsCache = createHastCachePlugins('block-filerefs')
+const inlineCache = createHastCachePlugins('inline')
+
+const REMARK_PLUGINS_PLAIN: PluggableList = [
   remarkGfm,
   remarkMath,
   remarkGfmAlerts,
   remarkBreaks,
   [remarkSafeHtml, { breaks: true }],
+  blockPlainCache.remarkCacheLookup as unknown as PluggableList[number],
+]
+
+const REMARK_PLUGINS_WITH_FILE_REFS: PluggableList = [
+  remarkGfm,
+  remarkMath,
+  remarkGfmAlerts,
+  remarkBreaks,
+  [remarkSafeHtml, { breaks: true }],
+  blockFileRefsCache.remarkCacheLookup as unknown as PluggableList[number],
 ]
 
 const INLINE_REMARK_PLUGINS: PluggableList = [
@@ -96,29 +139,29 @@ const INLINE_REMARK_PLUGINS: PluggableList = [
   remarkMath,
   remarkGfmAlerts,
   [remarkSafeHtml, { breaks: false }],
+  inlineCache.remarkCacheLookup as unknown as PluggableList[number],
 ]
 
-const REHYPE_PLUGINS: PluggableList = [
-  [rehypeKatex, { strict: false, throwOnError: false, errorColor: 'var(--desk-danger)' }],
-  [
-    rehypeHighlight,
-    {
-      languages: lowlightCommon,
-      detect: false,
-      ignoreMissing: true,
-      aliases: {
-        json: ['jsonc', 'json5'],
-        xml: ['svelte', 'astro'],
-        markdown: ['mdx'],
-      },
-    },
-  ],
+const BASE_REHYPE_PLUGINS: PluggableList = [
+  singletonKatexPlugin as unknown as PluggableList[number],
+  singletonHighlightPlugin as unknown as PluggableList[number],
   rehypeAnnotateCodeNodes,
 ]
 
+const REHYPE_PLUGINS_PLAIN: PluggableList = [
+  ...BASE_REHYPE_PLUGINS,
+  blockPlainCache.rehypeCacheStore as unknown as PluggableList[number],
+]
+
 const REHYPE_PLUGINS_WITH_FILE_REFS: PluggableList = [
-  ...REHYPE_PLUGINS,
+  ...BASE_REHYPE_PLUGINS,
   rehypeLinkBareFileRefs,
+  blockFileRefsCache.rehypeCacheStore as unknown as PluggableList[number],
+]
+
+const INLINE_REHYPE_PLUGINS: PluggableList = [
+  ...BASE_REHYPE_PLUGINS,
+  inlineCache.rehypeCacheStore as unknown as PluggableList[number],
 ]
 
 function extractReactText(node: React.ReactNode): string {
@@ -338,7 +381,7 @@ export function renderInlineMarkdown(text: string, keyPrefix: string): React.Rea
     <React.Fragment key={`${keyPrefix}-inline`}>
       <ReactMarkdown
         remarkPlugins={INLINE_REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
+        rehypePlugins={INLINE_REHYPE_PLUGINS}
         urlTransform={safeMarkdownUrlTransform}
         components={{
           p: ({ children }) => <>{children}</>,
@@ -969,8 +1012,8 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
       style={{ fontSize: isCompact ? 'inherit' : 'var(--desk-fs-base)' }}
     >
       <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={onOpenFile && !isUser ? REHYPE_PLUGINS_WITH_FILE_REFS : REHYPE_PLUGINS}
+        remarkPlugins={onOpenFile && !isUser ? REMARK_PLUGINS_WITH_FILE_REFS : REMARK_PLUGINS_PLAIN}
+        rehypePlugins={onOpenFile && !isUser ? REHYPE_PLUGINS_WITH_FILE_REFS : REHYPE_PLUGINS_PLAIN}
         remarkRehypeOptions={remarkRehypeOptions}
         urlTransform={effectiveUrlTransform}
         components={components}
@@ -983,21 +1026,67 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
 
 export const MarkdownMessageBlock = React.memo(MarkdownMessageInner)
 
+function countDisplayMathDelimsOutsideInlineCode(line: string): number {
+  let count = 0
+  let i = 0
+  while (i < line.length) {
+    const ch = line[i]
+    if (ch === '`') {
+      let tickLen = 1
+      while (line[i + tickLen] === '`') tickLen += 1
+      let j = i + tickLen
+      let closeIdx = -1
+      while (j < line.length) {
+        if (line[j] === '`') {
+          let run = 1
+          while (line[j + run] === '`') run += 1
+          if (run === tickLen) {
+            closeIdx = j
+            break
+          }
+          j += run
+          continue
+        }
+        j += 1
+      }
+      if (closeIdx >= 0) {
+        i = closeIdx + tickLen
+        continue
+      }
+      i += tickLen
+      continue
+    }
+    if (ch === '\\' && i + 1 < line.length) {
+      i += 2
+      continue
+    }
+    if (ch === '$' && line[i + 1] === '$') {
+      count += 1
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return count
+}
+
 /**
- * 在流式生成长文本期间，将位于顶层闭合边界（非代码块、非公式块、非折叠块、非列表/表格延续行）
- * 之前的已完成段落切分为稳定块交由 `React.memo` 缓存，仅对末尾活跃块做增量重解析，
- * 将流式 Markdown 复杂度从 O(N^2) 降至 O(N)。一旦流式结束（`streaming=false`），自动退回完整单文档渲染。
+ * 将长文本在顶层闭合边界（非代码围栏、非公式块、非折叠块、非缩进代码块、非列表/表格延续行）
+ * 切分为稳定分块，供流式与终态统一复用 `React.memo` 与 HAST LRU 缓存，
+ * 避免长回复在输出结束（`streaming: true -> false`）时丢弃分块触发全量重解析与间距跳变。
  */
-function splitStreamingMarkdownChunks(raw: string): string[] | null {
+export function splitMarkdownChunks(raw: string): string[] | null {
   if (raw.length < 360) return null
-  // 若包含引用式链接定义或脚注语法，保持单文档解析以确保跨段引用完整
-  if (raw.includes('[^') || /^\[[^\]\n]+\]:[ \t]/m.test(raw)) return null
+  // 若包含脚注、引用式链接/图片定义、页内锚点跳转或 LaTeX \[...\] 块，保持单文档解析以确保语义完整
+  if (raw.includes('[^')) return null
+  if (/^[ \t]{0,3}\[[^\]\n]+\]:/m.test(raw)) return null
+  if (raw.includes('](#')) return null
+  if (raw.includes('\\[')) return null
 
   const lines = raw.split('\n')
   const chunks: string[] = []
   let chunkStartLine = 0
-  let fenceChar: '`' | '~' | null = null
-  let fenceLen = 0
+  let activeFence: { char: '`' | '~'; count: number } | null = null
   let inMathBlock = false
   let detailsDepth = 0
 
@@ -1005,23 +1094,20 @@ function splitStreamingMarkdownChunks(raw: string): string[] | null {
     const line = lines[i]
     const trimmed = line.trim()
 
-    if (fenceChar !== null) {
-      const closeMatch = /^([ \t]{0,3})(`{3,}|~{3,})[ \t]*$/.exec(line)
-      if (closeMatch && closeMatch[2][0] === fenceChar && closeMatch[2].length >= fenceLen) {
-        fenceChar = null
-        fenceLen = 0
+    if (activeFence !== null) {
+      if (isFenceCloseLine(line, activeFence.char, activeFence.count)) {
+        activeFence = null
       }
       continue
     }
 
-    const openMatch = /^([ \t]{0,3})(`{3,}|~{3,})([^\n]*)$/.exec(line)
-    if (openMatch && !(openMatch[2][0] === '`' && openMatch[3].includes('`'))) {
-      fenceChar = openMatch[2][0] as '`' | '~'
-      fenceLen = openMatch[2].length
+    const fenceOpen = matchFenceOpenLine(line)
+    if (fenceOpen) {
+      activeFence = { char: fenceOpen.char, count: fenceOpen.count }
       continue
     }
 
-    if (trimmed === '$$') {
+    if (countDisplayMathDelimsOutsideInlineCode(line) % 2 === 1) {
       inMathBlock = !inMathBlock
       continue
     }
@@ -1032,14 +1118,19 @@ function splitStreamingMarkdownChunks(raw: string): string[] | null {
     if (detailsDepth > 0) continue
 
     if (trimmed === '' && i > chunkStartLine) {
-      const nextTrimmed = (lines[i + 1] ?? '').trim()
+      const nextLine = lines[i + 1] ?? ''
+      const nextTrimmed = nextLine.trim()
       // 不在列表缩进延续或有序列表/引用块紧邻空行处切分
       if (
         nextTrimmed !== '' &&
-        !/^(?:[ \t]{2,}|\t|>|[-*+][ \t]|\d+[.)][ \t]|\|)/.test(lines[i + 1] ?? '')
+        !/^(?:[ \t]{2,}|\t|>|[-*+][ \t]|\d+[.)][ \t]|\|)/.test(nextLine)
       ) {
-        const prevLine = (lines[i - 1] ?? '').trim()
-        if (!/^(?:>|[-*+][ \t]|\d+[.)][ \t]|\|)/.test(prevLine)) {
+        const prevRawLine = lines[i - 1] ?? ''
+        const prevLine = prevRawLine.trim()
+        if (
+          !/^(?:[ \t]{4,}|\t)/.test(prevRawLine) &&
+          !/^(?:>|[-*+][ \t]|\d+[.)][ \t]|\|)/.test(prevLine)
+        ) {
           const piece = lines.slice(chunkStartLine, i).join('\n').trim()
           if (piece.length >= 120) {
             chunks.push(piece)
@@ -1061,7 +1152,6 @@ function splitStreamingMarkdownChunks(raw: string): string[] | null {
 const StreamingAwareMarkdownMessage: React.FC<MarkdownMessageProps> = (props) => {
   const {
     content,
-    streaming,
     className = '',
     variant = 'default',
     onCopyText,
@@ -1070,10 +1160,7 @@ const StreamingAwareMarkdownMessage: React.FC<MarkdownMessageProps> = (props) =>
     onOpenFile,
     onOpenCodeInPane,
   } = props
-  const chunks = useMemo(
-    () => (streaming ? splitStreamingMarkdownChunks(content) : null),
-    [streaming, content]
-  )
+  const chunks = useMemo(() => splitMarkdownChunks(content), [content])
   if (!chunks) {
     return <MarkdownMessageBlock {...props} />
   }

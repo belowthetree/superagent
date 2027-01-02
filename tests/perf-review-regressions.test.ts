@@ -1,3 +1,5 @@
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
@@ -1198,5 +1200,395 @@ describe('Performance optimization review regressions (P0 / P1 / P2)', () => {
     expect(statusBlock).toContain("action === 'load'")
     expect(statusBlock).toContain("action === 'defer'")
     expect(statusBlock).toContain('deferred.pendingFinishedRunId = curDraft.runId')
+  })
+
+  it('Session-end lag fix 1: compacts large edit snapshots (>16KB) into multi-hunk unifiedDiff and dedupes/self-heals ACP sessions on disk', async () => {
+    const parserModPath: string = '../packages/builtin-plugins/src/plugin-agent/tool-detail-parser'
+    const {
+      LARGE_EDIT_SNAPSHOT_THRESHOLD_CHARS,
+      buildToolCallDetail,
+      parseUnifiedDiff,
+    } = (await import(parserModPath)) as {
+      LARGE_EDIT_SNAPSHOT_THRESHOLD_CHARS: number
+      buildToolCallDetail: (input: {
+        name: string
+        kind?: string
+        args: unknown
+        result?: unknown
+        content?: unknown
+      }) =>
+        | { type: 'edit'; filePath?: string; oldString?: string; newString?: string; unifiedDiff?: string }
+        | { type: 'read'; filePath?: string; content?: string; offset?: number; limit?: number }
+        | undefined
+      parseUnifiedDiff: (diffText?: string) => Array<{ type: string; content: string }>
+    }
+
+    // 1. Small edit (< 16KB) preserves oldString / newString verbatim
+    const smallDetail = buildToolCallDetail({
+      name: 'edit_file',
+      kind: 'edit',
+      args: { filePath: 'src/small.ts' },
+      content: [{ type: 'diff', path: 'src/small.ts', oldText: 'const a = 1\n', newText: 'const a = 2\n' }],
+    })
+    expect(smallDetail?.type).toBe('edit')
+    if (smallDetail?.type === 'edit') {
+      expect(smallDetail.unifiedDiff).toBeUndefined()
+      expect(smallDetail.oldString).toBe('const a = 1\n')
+      expect(smallDetail.newString).toBe('const a = 2\n')
+    }
+
+    // 2. Large edit (2000 lines, edits near top and bottom) compresses into compact multi-hunk unifiedDiff
+    const linesBefore = Array.from({ length: 2000 }, (_, i) => `export const line_${i + 1} = ${i + 1};`)
+    const linesAfter = [...linesBefore]
+    linesAfter[10] = 'export const line_11 = 1100; // changed top'
+    linesAfter[1980] = 'export const line_1981 = 198100; // changed bottom'
+    const oldText = linesBefore.join('\n')
+    const newText = linesAfter.join('\n')
+    expect(oldText.length + newText.length).toBeGreaterThan(LARGE_EDIT_SNAPSHOT_THRESHOLD_CHARS)
+
+    const largeDetail = buildToolCallDetail({
+      name: 'edit_file',
+      kind: 'edit',
+      args: { filePath: 'src/large.ts' },
+      content: [{ type: 'diff', path: 'src/large.ts', oldText, newText }],
+    })
+    expect(largeDetail?.type).toBe('edit')
+    if (largeDetail?.type === 'edit') {
+      expect(largeDetail.oldString).toBeUndefined()
+      expect(largeDetail.newString).toBeUndefined()
+      expect(largeDetail.unifiedDiff).toBeDefined()
+      const diffText = largeDetail.unifiedDiff!
+      expect(diffText.length).toBeLessThan((oldText.length + newText.length) * 0.1)
+      expect(diffText).toContain('--- a/src/large.ts')
+      expect(diffText).toContain('+++ b/src/large.ts')
+      expect(diffText).toContain('@@ -8,7 +8,7 @@')
+      expect(diffText).toContain('@@ -1978,7 +1978,7 @@')
+      const parsed = parseUnifiedDiff(diffText)
+      expect(parsed.some((l) => l.type === 'remove' && l.content.includes('line_11 = 11;'))).toBe(true)
+      expect(parsed.some((l) => l.type === 'add' && l.content.includes('changed top'))).toBe(true)
+      expect(parsed.some((l) => l.type === 'add' && l.content.includes('changed bottom'))).toBe(true)
+    }
+
+    // 3. AgentSessionStore dedupes ACP read detail + duplicated msg.toolCalls args on disk and restores on reload
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-acp-dedupe-'))
+    tempDirs.push(dir)
+    const store1 = new AgentSessionStore(dir)
+    const ses = await store1.createSession({ title: 'ACP Dedupe' })
+    const readContent = 'line\n'.repeat(2000)
+    const bigArgs = { filePath: 'src/big.ts', payload: 'x'.repeat(2000) }
+    const readCall = {
+      id: 'acp-read-1',
+      name: 'read_file',
+      source: 'acp' as const,
+      risk: 'read' as const,
+      kind: 'read' as const,
+      args: bigArgs,
+      status: 'ok' as const,
+      result: readContent,
+      detail: { type: 'read' as const, filePath: 'src/big.ts', content: readContent },
+    }
+    const editCall = {
+      id: 'acp-edit-1',
+      name: 'edit_file',
+      source: 'acp' as const,
+      risk: 'mutate' as const,
+      kind: 'edit' as const,
+      args: { filePath: 'src/large.ts' },
+      status: 'ok' as const,
+      detail: { type: 'edit' as const, filePath: 'src/large.ts', oldString: oldText, newString: newText },
+    }
+    await store1.appendMessage(ses.id, {
+      role: 'assistant',
+      content: 'Done',
+      toolCalls: [{ ...readCall }, { ...editCall }],
+      blocks: [
+        { kind: 'tool-call', toolCall: { ...readCall } },
+        { kind: 'tool-call', toolCall: { ...editCall } },
+      ],
+    })
+
+    const sessionPath = path.join(dir, 'agent', 'sessions', `${ses.id}.json`)
+    const rawDisk = JSON.parse(await fsp.readFile(sessionPath, 'utf8'))
+    const diskMsg = rawDisk.messages[0]
+    expect(diskMsg.blocks[0].toolCall.detail).toBeUndefined()
+    expect(diskMsg.blocks[1].toolCall.detail.oldString).toBeUndefined()
+    expect(diskMsg.blocks[1].toolCall.detail.newString).toBeUndefined()
+    expect(diskMsg.blocks[1].toolCall.detail.unifiedDiff).toContain('@@ -8,7 +8,7 @@')
+    expect(diskMsg.toolCalls[0].args).toEqual({})
+    expect(diskMsg.toolCalls[0].detail).toBeUndefined()
+    expect(diskMsg.toolCalls[0].result).toBeUndefined()
+
+    const store2 = new AgentSessionStore(dir)
+    const reloaded = await store2.getSession(ses.id)
+    const reloadedMsg = reloaded!.messages[0]
+    expect(reloadedMsg.blocks?.[0].kind === 'tool-call' && reloadedMsg.blocks[0].toolCall.detail).toEqual({
+      type: 'read',
+      filePath: 'src/big.ts',
+      content: readContent,
+    })
+    expect(reloadedMsg.toolCalls?.[0].args).toEqual(bigArgs)
+    expect(reloadedMsg.toolCalls?.[0].result).toBe(readContent)
+    expect(reloadedMsg.toolCalls?.[0].detail).toEqual({
+      type: 'read',
+      filePath: 'src/big.ts',
+      content: readContent,
+    })
+
+    // 4. Legacy on-disk session with giant oldString/newString auto-compacts on load + next write
+    const legacyRaw = JSON.parse(await fsp.readFile(sessionPath, 'utf8'))
+    legacyRaw.messages[0].blocks[1].toolCall.detail = {
+      type: 'edit',
+      filePath: 'src/large.ts',
+      oldString: oldText,
+      newString: newText,
+    }
+    await fsp.writeFile(sessionPath, JSON.stringify(legacyRaw), 'utf8')
+    const store3 = new AgentSessionStore(dir)
+    const healed = await store3.getSession(ses.id)
+    const healedBlock = healed!.messages[0].blocks![1]
+    expect(healedBlock.kind === 'tool-call' && healedBlock.toolCall.detail?.type === 'edit' && healedBlock.toolCall.detail.oldString).toBeUndefined()
+    await store3.appendMessage(ses.id, { role: 'user', content: 'follow up' })
+    const rawHealedDisk = JSON.parse(await fsp.readFile(sessionPath, 'utf8'))
+    expect(rawHealedDisk.messages[0].blocks[1].toolCall.detail.oldString).toBeUndefined()
+    expect(rawHealedDisk.messages[0].blocks[1].toolCall.detail.unifiedDiff).toContain('@@ -1978,7 +1978,7 @@')
+  })
+
+  it('Session-end lag fix 2: blocks duplicate active loadSession on agent:status and stabilizes sessionActionsState turn refs', async () => {
+    const panelModPath: string = '../packages/builtin-plugins/src/plugin-agent/AgentPanel'
+    const { resolveAgentStatusDraftSyncAction, stabilizeSessionActionsState } = (await import(
+      panelModPath
+    )) as {
+      resolveAgentStatusDraftSyncAction: (params: {
+        active: boolean
+        activeSessionId: string | null
+        draft: { sessionId: string; runId: string; startedAt: number } | null
+        activeRuns: readonly { runId: string }[]
+        pendingFinishedRunId: string | null
+        now?: number
+      }) => 'none' | 'load' | 'defer'
+      stabilizeSessionActionsState: (
+        prev: {
+          sessionId: string
+          runtimeId: string
+          supportsFork: boolean
+          supportsRewind: boolean
+          turns: Record<
+            string,
+            { canFork: boolean; canRewind: boolean; forkCursorId?: string; rewindCursorId?: string }
+          >
+        } | null,
+        next: {
+          sessionId: string
+          runtimeId: string
+          supportsFork: boolean
+          supportsRewind: boolean
+          turns: Record<
+            string,
+            { canFork: boolean; canRewind: boolean; forkCursorId?: string; rewindCursorId?: string }
+          >
+        } | null
+      ) => {
+        sessionId: string
+        runtimeId: string
+        supportsFork: boolean
+        supportsRewind: boolean
+        turns: Record<
+          string,
+          { canFork: boolean; canRewind: boolean; forkCursorId?: string; rewindCursorId?: string }
+        >
+      } | null
+    }
+
+    // Active panel where run-done already set pendingFinishedRunId must skip duplicate loadSession
+    expect(
+      resolveAgentStatusDraftSyncAction({
+        active: true,
+        activeSessionId: 'ses-1',
+        draft: { sessionId: 'ses-1', runId: 'run-1', startedAt: 1000 },
+        activeRuns: [],
+        pendingFinishedRunId: 'run-1',
+        now: 3000,
+      })
+    ).toBe('none')
+
+    const prevActions = {
+      sessionId: 'ses-1',
+      runtimeId: 'opencode',
+      supportsFork: true,
+      supportsRewind: true,
+      turns: {
+        u1: { canFork: true, canRewind: true, forkCursorId: 'c1', rewindCursorId: 'r1' },
+      },
+    }
+    // Identical state returns exact same object reference
+    expect(
+      stabilizeSessionActionsState(prevActions, {
+        ...prevActions,
+        turns: { u1: { ...prevActions.turns.u1 } },
+      })
+    ).toBe(prevActions)
+
+    // Appending u2 keeps u1 reference identical
+    const appended = stabilizeSessionActionsState(prevActions, {
+      ...prevActions,
+      turns: {
+        u1: { canFork: true, canRewind: true, forkCursorId: 'c1', rewindCursorId: 'r1' },
+        u2: { canFork: true, canRewind: false, forkCursorId: 'c2' },
+      },
+    })
+    expect(appended).not.toBe(prevActions)
+    expect(appended?.turns.u1).toBe(prevActions.turns.u1)
+
+    // Changing forkCursorId replaces entry instead of falsely treating equal
+    const updatedCursor = stabilizeSessionActionsState(prevActions, {
+      ...prevActions,
+      turns: {
+        u1: { canFork: true, canRewind: true, forkCursorId: 'c1-new', rewindCursorId: 'r1' },
+      },
+    })
+    expect(updatedCursor).not.toBe(prevActions)
+    expect(updatedCursor?.turns.u1.forkCursorId).toBe('c1-new')
+  })
+
+  it('Session-end lag fix 3: isTurnExpansionEquivalent isolates historical turns from unrelated disclosure toggles', async () => {
+    const streamModPath: string = '../packages/builtin-plugins/src/plugin-agent/ConversationStream'
+    const foldModPath: string = '../packages/builtin-plugins/src/plugin-agent/conversation-folding'
+    const { isTurnExpansionEquivalent } = (await import(streamModPath)) as {
+      isTurnExpansionEquivalent: (prev: unknown, next: unknown, turn: unknown) => boolean
+    }
+    const { createExpansionState, toggleItemExpanded, toggleTurnExpanded } = (await import(
+      foldModPath
+    )) as {
+      createExpansionState: () => unknown
+      toggleItemExpanded: (state: unknown, input: { itemId: string; standalone: boolean }) => unknown
+      toggleTurnExpanded: (state: unknown, turnId: string) => unknown
+    }
+
+    const turns = buildConversationTurns([
+      { id: 'u1', role: 'user', content: 'first', createdAt: 1 },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: 'final',
+        createdAt: 2,
+        blocks: [
+          {
+            kind: 'tool-call',
+            toolCall: {
+              id: 'tc1',
+              name: 'read_file',
+              source: 'builtin',
+              risk: 'read',
+              args: {},
+              status: 'ok',
+            },
+          },
+          { kind: 'text', id: 'tx1', text: 'final' },
+        ],
+      },
+    ])
+    const turn = turns[0]
+    const base = createExpansionState()
+    const toggledOtherItem = toggleItemExpanded(base, { itemId: 'tc-other', standalone: false })
+    expect(isTurnExpansionEquivalent(base, toggledOtherItem, turn)).toBe(true)
+
+    // Folded historical turn ignores internal item toggle while collapsed, reacts when expanded
+    const toggledHiddenChild = toggleItemExpanded(base, { itemId: 'tc1', standalone: false })
+    expect(isTurnExpansionEquivalent(base, toggledHiddenChild, turn)).toBe(true)
+    const expandedTurn = toggleTurnExpanded(base, turn.id)
+    expect(isTurnExpansionEquivalent(base, expandedTurn, turn)).toBe(false)
+    const expandedWithChild = toggleItemExpanded(expandedTurn, { itemId: 'tc1', standalone: false })
+    expect(isTurnExpansionEquivalent(expandedTurn, expandedWithChild, turn)).toBe(false)
+  })
+
+  it('Session-end lag fix 4: MarkdownMessage reuses HAST LRU cache cleanly across streaming/final/urlTransform modes and guards splitMarkdownChunks', async () => {
+    const mdModPath: string = '../packages/builtin-plugins/src/plugin-agent/MarkdownMessage'
+    const pluginsModPath: string = '../packages/builtin-plugins/src/plugin-agent/markdown-plugins'
+    const { MarkdownMessage, splitMarkdownChunks } = (await import(mdModPath)) as {
+      MarkdownMessage: React.FC<{
+        content: string
+        streaming?: boolean
+        urlTransform?: (url: string, key: string) => string
+        onOpenFile?: (target: { filePath: string }) => void
+      }>
+      splitMarkdownChunks: (raw: string) => string[] | null
+    }
+    const { clearMarkdownHastCache, getMarkdownHastCacheStats } = (await import(
+      pluginsModPath
+    )) as {
+      clearMarkdownHastCache: () => void
+      getMarkdownHastCacheStats: () => {
+        entries: number
+        totalChars: number
+        hits: number
+        misses: number
+      }
+    }
+
+    // 1. splitMarkdownChunks guards footnotes, ref links, anchors, \[...\], blockquote fences & indented code
+    const pad = 'This is a long explanatory paragraph designed to exceed the minimum chunking threshold cleanly. '.repeat(5)
+    expect(splitMarkdownChunks(`${pad}\n\n${pad}[^1]\n\n[^1]: note`)).toBeNull()
+    expect(splitMarkdownChunks(`${pad}\n\nSee [docs][d].\n\n[d]: https://example.com`)).toBeNull()
+    expect(splitMarkdownChunks(`${pad}\n\nJump [here](#section).\n\n${pad}`)).toBeNull()
+    expect(splitMarkdownChunks(`${pad}\n\n\\[\nx = 1\n\\]\n\n${pad}`)).toBeNull()
+    const bqChunks = splitMarkdownChunks(
+      `${pad}\n\n> \`\`\`ts\n> const a = 1;\n\n> const b = 2;\n> \`\`\`\n\nClosing paragraph.\n\n${pad}`
+    )
+    expect(
+      bqChunks === null || bqChunks.every((c) => !c.includes('const b = 2;') || c.includes('```ts'))
+    ).toBe(true)
+    const indentedDoc = `${pad}\n\n    const line1 = 1;\n\n    const line2 = 2;\n\n${pad}`
+    const indentedChunks = splitMarkdownChunks(indentedDoc)
+    expect(indentedChunks === null || indentedChunks.every((c) => !c.startsWith('    const line2'))).toBe(
+      true
+    )
+
+    // 2. Identical chunking across streaming=true and streaming=false
+    const multiSection = `${pad}\n\n\`\`\`ts\nexport const answer = 42;\n\`\`\`\n\nCheck [guide](https://example.com) and \`src/app.ts:10\` plus ![img](https://example.com/a.png).\n\n${pad}`
+    const chunks = splitMarkdownChunks(multiSection)
+    expect(chunks && chunks.length).toBeGreaterThan(1)
+
+    // 3. HAST LRU cache hits across streaming -> final and isolates urlTransform mutations
+    clearMarkdownHastCache()
+    const htmlStreaming = renderToStaticMarkup(
+      React.createElement(MarkdownMessage, {
+        content: multiSection,
+        streaming: true,
+        onOpenFile: () => undefined,
+      })
+    )
+    const afterCold = getMarkdownHastCacheStats()
+    expect(afterCold.misses).toBeGreaterThan(0)
+    expect(afterCold.entries).toBeGreaterThan(0)
+
+    const htmlFinal = renderToStaticMarkup(
+      React.createElement(MarkdownMessage, {
+        content: multiSection,
+        streaming: false,
+        onOpenFile: () => undefined,
+      })
+    )
+    const afterWarm = getMarkdownHastCacheStats()
+    expect(htmlFinal).toBe(htmlStreaming)
+    expect(afterWarm.hits).toBeGreaterThan(afterCold.hits)
+
+    // Untrusted urlTransform blocking images must NOT poison subsequent trusted renders
+    const htmlBlocked = renderToStaticMarkup(
+      React.createElement(MarkdownMessage, {
+        content: multiSection,
+        urlTransform: (url, key) => (key === 'src' ? '' : url),
+        onOpenFile: () => undefined,
+      })
+    )
+    expect(htmlBlocked).not.toContain('src="https://example.com/a.png"')
+
+    const htmlTrustedAgain = renderToStaticMarkup(
+      React.createElement(MarkdownMessage, {
+        content: multiSection,
+        onOpenFile: () => undefined,
+      })
+    )
+    expect(htmlTrustedAgain).toContain('src="https://example.com/a.png"')
+    expect(htmlTrustedAgain).toBe(htmlStreaming)
   })
 })

@@ -1193,7 +1193,35 @@ const renderGroupedTimelineItems = (
     })
   })
 
-const TurnViewInner: React.FC<{
+export function isTurnExpansionEquivalent(
+  prev: ConversationExpansionState,
+  next: ConversationExpansionState,
+  turn: ConversationTurn
+): boolean {
+  if (prev === next) return true
+  const nextTurnExp = isTurnExpanded(next, turn.id)
+  if (isTurnExpanded(prev, turn.id) !== nextTurnExp) return false
+  const isFoldedWorkHidden =
+    turn.workBlocks.length > 0 &&
+    turn.finalReplyBlocks.length > 0 &&
+    shouldFoldCompletedTurn(turn.workBlocks) &&
+    !nextTurnExp
+  const checkBlocks = (blocks: readonly AgentMessageBlock[]) => {
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i]
+      const id = b.kind === 'thought' ? b.id : b.kind === 'tool-call' ? b.toolCall.id : ''
+      if (!id) continue
+      if (isItemExpanded(prev, id, false) !== isItemExpanded(next, id, false)) return false
+      if (isGroupExpanded(prev, id) !== isGroupExpanded(next, id)) return false
+    }
+    return true
+  }
+  if (!isFoldedWorkHidden && !checkBlocks(turn.workBlocks)) return false
+  if (!checkBlocks(turn.trailingBlocks)) return false
+  return true
+}
+
+interface TurnViewProps {
   turn: ConversationTurn
   activeSessionId?: string | null
   cwd?: string
@@ -1211,8 +1239,8 @@ const TurnViewInner: React.FC<{
   onPreviewImage?: (img: ConversationImagePreviewItem) => void
   turnActions?: AgentTurnActionsAvailability
   turnActionsDisabled?: boolean
-  forkingUserMessageId?: string | null
-  rewindingUserMessageId?: string | null
+  isForkingTurn?: boolean
+  isRewindingTurn?: boolean
   onForkTurn?: (userMessageId: string) => void
   onRegenerateTurn?: (userMessageId: string) => void
   onOpenFile?: (target: ChatFileLinkTarget) => void
@@ -1224,7 +1252,9 @@ const TurnViewInner: React.FC<{
     before?: string
     after?: string
   }) => void
-}> = ({
+}
+
+const TurnViewInner: React.FC<TurnViewProps> = ({
   turn,
   activeSessionId,
   cwd,
@@ -1239,8 +1269,8 @@ const TurnViewInner: React.FC<{
   onPreviewImage,
   turnActions,
   turnActionsDisabled,
-  forkingUserMessageId,
-  rewindingUserMessageId,
+  isForkingTurn,
+  isRewindingTurn,
   onForkTurn,
   onRegenerateTurn,
   onOpenFile,
@@ -1284,11 +1314,9 @@ const TurnViewInner: React.FC<{
   const userMsg = turn.userMessage
   const canForkTurn = Boolean(userMsg && turnActions?.canFork && onForkTurn)
   const canRegenerateTurn = Boolean(userMsg && turnActions?.canRewind && onRegenerateTurn)
-  const isForkingThis = Boolean(userMsg && forkingUserMessageId === userMsg.id)
-  const isRewindingThis = Boolean(userMsg && rewindingUserMessageId === userMsg.id)
-  const actionDisabled = Boolean(
-    turnActionsDisabled || forkingUserMessageId || rewindingUserMessageId
-  )
+  const isForkingThis = Boolean(isForkingTurn)
+  const isRewindingThis = Boolean(isRewindingTurn)
+  const actionDisabled = Boolean(turnActionsDisabled)
   const renderTurnActionButtons = () =>
     userMsg && (canForkTurn || canRegenerateTurn) ? (
       <>
@@ -1553,7 +1581,44 @@ const TurnViewInner: React.FC<{
   )
 }
 
-const TurnView = React.memo(TurnViewInner)
+function areTurnViewPropsEqual(prev: TurnViewProps, next: TurnViewProps): boolean {
+  if (prev.turn !== next.turn) return false
+  if (prev.activeSessionId !== next.activeSessionId) return false
+  if (prev.cwd !== next.cwd) return false
+  if (prev.turnActionsDisabled !== next.turnActionsDisabled) return false
+  if (prev.isForkingTurn !== next.isForkingTurn) return false
+  if (prev.isRewindingTurn !== next.isRewindingTurn) return false
+  if (prev.turnActions !== next.turnActions) {
+    if (
+      !prev.turnActions ||
+      !next.turnActions ||
+      prev.turnActions.canFork !== next.turnActions.canFork ||
+      prev.turnActions.canRewind !== next.turnActions.canRewind
+    ) {
+      return false
+    }
+  }
+  if (
+    prev.onToggleItem !== next.onToggleItem ||
+    prev.onToggleGroup !== next.onToggleGroup ||
+    prev.onToggleTurn !== next.onToggleTurn ||
+    prev.onCopyText !== next.onCopyText ||
+    prev.getCachedAttachmentUrl !== next.getCachedAttachmentUrl ||
+    prev.loadAttachmentUrl !== next.loadAttachmentUrl ||
+    prev.loadToolCallDetail !== next.loadToolCallDetail ||
+    prev.onPreviewImage !== next.onPreviewImage ||
+    prev.onForkTurn !== next.onForkTurn ||
+    prev.onRegenerateTurn !== next.onRegenerateTurn ||
+    prev.onOpenFile !== next.onOpenFile ||
+    prev.onOpenCodeInPane !== next.onOpenCodeInPane ||
+    prev.onOpenDiffInPane !== next.onOpenDiffInPane
+  ) {
+    return false
+  }
+  return isTurnExpansionEquivalent(prev.expansion, next.expansion, next.turn)
+}
+
+const TurnView = React.memo(TurnViewInner, areTurnViewPropsEqual)
 
 const LiveDraftView: React.FC<{
   draft: StreamingDraft
@@ -1950,7 +2015,7 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
 
   // Paseo `unfoldedHostIds`: keep a completed turn expanded if the user had any disclosure open
   // inside it while it was streaming.
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     // 正在流式输出期间（draft !== null）无需遍历和克隆全部历史轮次数组
     const { nextPendingDraftIds, turnIdToExpand } = resolveDraftTurnContinuity({
       draftBlocks: draft ? draft.blocks : null,
@@ -2480,26 +2545,35 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
                   </button>
                 </div>
               )}
-              {visibleEntries.map((entry) =>
-                entry.entryKind === 'summary' ? (
-                  <SummaryCheckpoint
-                    key={entry.id}
-                    entryId={entry.id}
-                    msg={entry.message}
-                    onCopyText={onCopyText}
-                    onOpenFile={onOpenFile}
-                  />
-                ) : entry.entryKind === 'error' ? (
-                  <ErrorRow
-                    key={entry.id}
-                    entryId={entry.id}
-                    msg={entry.message}
-                    retryPrompt={entry.retryPrompt}
-                    onRetryPrompt={onRetryPrompt}
-                    onCopyText={onCopyText}
-                    onFallbackToBuiltin={onFallbackToBuiltin}
-                  />
-                ) : (
+              {visibleEntries.map((entry) => {
+                if (entry.entryKind === 'summary') {
+                  return (
+                    <SummaryCheckpoint
+                      key={entry.id}
+                      entryId={entry.id}
+                      msg={entry.message}
+                      onCopyText={onCopyText}
+                      onOpenFile={onOpenFile}
+                    />
+                  )
+                }
+                if (entry.entryKind === 'error') {
+                  return (
+                    <ErrorRow
+                      key={entry.id}
+                      entryId={entry.id}
+                      msg={entry.message}
+                      retryPrompt={entry.retryPrompt}
+                      onRetryPrompt={onRetryPrompt}
+                      onCopyText={onCopyText}
+                      onFallbackToBuiltin={onFallbackToBuiltin}
+                    />
+                  )
+                }
+                const userMsgId = entry.userMessage?.id
+                const turnActions = userMsgId ? turnActionsByUserMessageId?.[userMsgId] : undefined
+                const hasTurnActions = Boolean(turnActions?.canFork || turnActions?.canRewind)
+                return (
                   <TurnView
                     key={entry.id}
                     turn={entry}
@@ -2514,14 +2588,20 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
                     loadAttachmentUrl={loadAttachmentUrl}
                     loadToolCallDetail={loadToolCallDetail}
                     onPreviewImage={onPreviewImage}
-                    turnActions={
-                      entry.userMessage
-                        ? turnActionsByUserMessageId?.[entry.userMessage.id]
-                        : undefined
+                    turnActions={turnActions}
+                    turnActionsDisabled={
+                      hasTurnActions
+                        ? Boolean(
+                            turnActionsDisabled || forkingUserMessageId || rewindingUserMessageId
+                          )
+                        : false
                     }
-                    turnActionsDisabled={turnActionsDisabled}
-                    forkingUserMessageId={forkingUserMessageId}
-                    rewindingUserMessageId={rewindingUserMessageId}
+                    isForkingTurn={
+                      hasTurnActions && Boolean(userMsgId && forkingUserMessageId === userMsgId)
+                    }
+                    isRewindingTurn={
+                      hasTurnActions && Boolean(userMsgId && rewindingUserMessageId === userMsgId)
+                    }
                     onForkTurn={onForkTurn}
                     onRegenerateTurn={onRegenerateTurn}
                     onOpenFile={onOpenFile}
@@ -2529,7 +2609,7 @@ const ConversationStreamInner: React.FC<ConversationStreamProps> = ({
                     onOpenDiffInPane={onOpenDiffInPane}
                   />
                 )
-              )}
+              })}
             </>
           )}
 
