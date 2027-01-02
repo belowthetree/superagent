@@ -10,3 +10,4 @@ packages/mobile-app/android/.gradle/
 packages/mobile-app/android/**/build/
 packages/mobile-app/android/local.properties
 superagent.lnk
+tmp/

@@ -8,6 +8,7 @@ COPY packages/shared/package.json packages/shared/
 COPY packages/remote-protocol/package.json packages/remote-protocol/
 COPY packages/remote-relay/package.json packages/remote-relay/
 
+ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
 RUN pnpm install --frozen-lockfile --filter @superagent/remote-relay...
 
 COPY packages/shared packages/shared

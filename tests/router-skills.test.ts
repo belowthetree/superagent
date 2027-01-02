@@ -104,14 +104,15 @@ async function createRouterSkillEnv(opts?: {
 }
 
 describe('Router Agent Skills System', () => {
-  it('ships 7 complete built-in tool guide skills covering router, plugin development, desktop, widget/memory, and mcp/plugin families', () => {
-    expect(BUILTIN_ROUTER_SKILLS).toHaveLength(7)
+  it('ships 8 complete built-in tool guide skills covering router, plugin development, relay deployment, desktop, widget/memory, and mcp/plugin families', () => {
+    expect(BUILTIN_ROUTER_SKILLS).toHaveLength(8)
     const ids = BUILTIN_ROUTER_SKILLS.map((s) => s.id)
     expect(ids).toEqual([
       'guide-router-workspace',
       'guide-router-comm',
       'guide-router-triggers',
       'guide-plugin-development',
+      'guide-relay-deploy',
       'guide-desktop-windows',
       'guide-widgets-memory',
       'guide-mcp-plugins',
@@ -143,6 +144,37 @@ describe('Router Agent Skills System', () => {
     expect(pluginDevSkill).not.toContain('Tier 0')
     expect(pluginDevSkill).not.toContain('pnpm pack:plugin')
     expect(pluginDevSkill).not.toContain('packages/builtin-plugins')
+
+    const relayDeploySkill = BUILTIN_ROUTER_SKILLS.find((s) => s.id === 'guide-relay-deploy')?.content ?? ''
+    for (const token of [
+      'ssh',
+      '@superagent/remote-relay',
+      '/healthz',
+      '/ws',
+      '426',
+      '8787',
+      'RELAY_JOIN_TOKEN',
+      'RELAY_TRUST_PROXY',
+      'wss://',
+      'router.subagent.list',
+      'router.comm.send',
+      '设置 → 移动端连接',
+      'memory.remember',
+      'untrusted-trigger',
+      'ELECTRON_SKIP_BINARY_DOWNLOAD=1',
+      'new_sqlite_classes',
+      'env_file',
+      '失焦',
+      '连接与监听',
+      '当前派生路由 ID',
+      'packages/remote-relay/docker-compose.yml',
+    ]) {
+      expect(relayDeploySkill).toContain(token)
+    }
+    expect(relayDeploySkill).not.toContain('docker-compose.override.yml')
+    expect(relayDeploySkill).toContain('--env-file .env -f packages/remote-relay/docker-compose.yml')
+    expect(relayDeploySkill).not.toContain('--project-directory /opt/superagent-relay')
+    expect(relayDeploySkill).not.toMatch(/docker compose[^`\n]*--project-directory/)
   })
 
   it('matches skills against router toolPolicy and installed MCP/plugin tools', async () => {
@@ -155,6 +187,7 @@ describe('Router Agent Skills System', () => {
       'guide-router-comm',
       'guide-router-triggers',
       'guide-plugin-development',
+      'guide-relay-deploy',
       'guide-widgets-memory',
     ])
     const defaultAll = await agentRouter.listSkills(DEFAULT_SEARCH_ROUTER_ID, {
@@ -377,6 +410,20 @@ describe('Router Agent Skills System', () => {
     expect(readPluginDev.ok).toBe(true)
     expect(readPluginDev.skill.content).toContain('superagent-deskp-v2')
 
+    const sshListRes = (await listTool.execute({ query: 'ssh' }, routerCtx)) as {
+      ok: boolean
+      skills: Array<{ id: string }>
+    }
+    expect(sshListRes.ok).toBe(true)
+    expect(sshListRes.skills.map((s) => s.id)).toEqual(['guide-relay-deploy'])
+
+    const readRelayDeploy = (await readTool.execute({ skillId: 'guide-relay-deploy' }, routerCtx)) as {
+      ok: boolean
+      skill: { id: string; content: string }
+    }
+    expect(readRelayDeploy.ok).toBe(true)
+    expect(readRelayDeploy.skill.content).toContain('@superagent/remote-relay')
+
     // Deny skill and verify tool enforces policy
     await agentRouter.updateRouter(DEFAULT_SEARCH_ROUTER_ID, {
       skillPolicy: { enabled: true, deny: ['guide-router-triggers'] },
@@ -400,7 +447,7 @@ describe('Router Agent Skills System', () => {
 
     // Viewer detail reports enabledSkillCount
     const detail = await agentRouter.getViewerDetail(DEFAULT_SEARCH_ROUTER_ID)
-    expect(detail?.builtinPipeline.enabledSkillCount).toBe(5)
+    expect(detail?.builtinPipeline.enabledSkillCount).toBe(6)
 
     // 1) Normal trusted-user direct /<skill-id> preload injects both <available_skills> and <invoked_skill>
     const res1 = await agentRouter.dispatchFromSearch(DEFAULT_SEARCH_ROUTER_ID, {
@@ -573,6 +620,9 @@ describe('Router Agent Skills System', () => {
     expect(reEnablePreview.find((s) => s.id === 'guide-plugin-development')?.disabledReason).toBe(
       'tools-unavailable'
     )
+    expect(reEnablePreview.find((s) => s.id === 'guide-relay-deploy')?.disabledReason).toBe(
+      'tools-unavailable'
+    )
 
     // Widget-only draft router enables guide-plugin-development without router.comm.* / router.session.*
     const widgetOnlyPreview = await agentRouter.listSkills(router.id, {
@@ -583,6 +633,31 @@ describe('Router Agent Skills System', () => {
       },
     })
     expect(widgetOnlyPreview.find((s) => s.id === 'guide-plugin-development')?.enabled).toBe(true)
+    expect(widgetOnlyPreview.find((s) => s.id === 'guide-relay-deploy')?.disabledReason).toBe(
+      'tools-unavailable'
+    )
+
+    // router.session.*-only draft router must NOT enable guide-relay-deploy
+    const sessionOnlyPreview = await agentRouter.listSkills(router.id, {
+      includeDisabled: true,
+      draftOverride: {
+        toolPolicy: { allow: ['router.session.*'], includeDesktopTools: false },
+        skillPolicy: { enabled: true },
+      },
+    })
+    expect(sessionOnlyPreview.find((s) => s.id === 'guide-relay-deploy')?.disabledReason).toBe(
+      'tools-unavailable'
+    )
+
+    // router.comm.*-only draft router enables guide-relay-deploy
+    const commOnlyPreview = await agentRouter.listSkills(router.id, {
+      includeDisabled: true,
+      draftOverride: {
+        toolPolicy: { allow: ['router.comm.*'], includeDesktopTools: false },
+        skillPolicy: { enabled: true },
+      },
+    })
+    expect(commOnlyPreview.find((s) => s.id === 'guide-relay-deploy')?.enabled).toBe(true)
 
     // listSkills(undefined, { query, tag }) filters properly
     const filteredAll = await agentRouter.listSkills(undefined, { query: 'github', tag: 'trigger' })

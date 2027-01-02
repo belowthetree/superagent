@@ -6,16 +6,16 @@ services:
     container_name: superagent-remote-relay
     restart: unless-stopped
     ports:
-      - '8787:8787'
+      - '${RELAY_BIND_HOST:-127.0.0.1}:8787:8787'
     environment:
       HOST: '0.0.0.0'
       PORT: '8787'
       # Optional: restrict which PC hosts can register routes on this relay instance.
-      # RELAY_JOIN_TOKEN: 'replace-with-random-secret'
-      RELAY_MAX_CLIENTS_PER_ROUTE: '16'
-      RELAY_RATE_LIMIT_MAX: '60'
-      RELAY_RATE_LIMIT_WINDOW_MS: '60000'
-      RELAY_TRUST_PROXY: 'true'
+      RELAY_JOIN_TOKEN: '${RELAY_JOIN_TOKEN:-}'
+      RELAY_MAX_CLIENTS_PER_ROUTE: '${RELAY_MAX_CLIENTS_PER_ROUTE:-16}'
+      RELAY_RATE_LIMIT_MAX: '${RELAY_RATE_LIMIT_MAX:-60}'
+      RELAY_RATE_LIMIT_WINDOW_MS: '${RELAY_RATE_LIMIT_WINDOW_MS:-60000}'
+      RELAY_TRUST_PROXY: '${RELAY_TRUST_PROXY:-true}'
     healthcheck:
       test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:8787/healthz | grep -q "\"ok\""']
       interval: 30s

@@ -522,6 +522,14 @@ describe('Phase 32.1 — remote-relay (Node & Cloudflare DO parity)', () => {
 
     const dockerfile = fs.readFileSync(path.join(repoRoot, 'packages/remote-relay/Dockerfile'), 'utf8')
     expect(dockerfile).toContain('pnpm@12.3.4')
+    expect(dockerfile).toContain('ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1')
+    const compose = fs.readFileSync(
+      path.join(repoRoot, 'packages/remote-relay/docker-compose.yml'),
+      'utf8'
+    )
+    expect(compose).toContain("'${RELAY_BIND_HOST:-127.0.0.1}:8787:8787'")
+    expect(compose).toContain("'${RELAY_TRUST_PROXY:-true}'")
+    expect(compose).toContain("'${RELAY_JOIN_TOKEN:-}'")
     const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8')
     expect(gitignore).toContain('packages/mobile-app/android/app/src/main/assets/public/')
   })
