@@ -172,18 +172,19 @@ packages/builtin-plugins/src/
 
 ## 五、多路由编排层（`plugin-agent/router/*`）
 
-`AgentRouterService`（提供 `ctx.agentRouter` 与 `router.*` RPC）叠加在 `ctx.agent` 之上，使多个路由 Agent 按隔离作用域协作：
+`AgentRouterService`（提供 `ctx.agentRouter` 与 `router.*` RPC）叠加在 `ctx.agent` 之上，使多个路由 Agent 按隔离作用域协作。默认工具策略（`DEFAULT_ROUTER_TOOL_POLICY` / `DEFAULT_SEARCH_ROUTER_TOOL_POLICY`）对内置默认路由与新建自定义路由统一放行 `['router.*', 'widget.*', 'plugin.*']`（`includeDesktopTools: true`、`includePluginTools: true`、`includeMcpTools: false`），默认解锁插件/挂件相关指引技能（`guide-plugin-development`、`guide-widgets-memory`，以及在安装含 `agentTools` 插件时自动解锁 `guide-mcp-plugins`），其余桌面/窗口/文件系统/Shell 与外部 MCP 工具保持默认关闭。
 
 | 模块 | 职责与关键机制 |
 | :--- | :--- |
-| `service.ts` / `store.ts` | 管理路由配置（含默认搜索路由 `router-search-default`）、触发器实例与跨会话派发记录持久化；支持从搜索入口、通知中心、斜杠指令或外部 RPC 派发。 |
-| `scope-guard.ts`（`ScopeGuard`） | 基于 `realpath` 进行工作区根目录与路径包含硬校验（`isPathWithinBase`），防止符号链接越界访问。 |
-| `comm-bus.ts`（`AgentCommBus`） | 跨会话/跨路由通信总线，支持 `ask` / `send` / `broadcast`（可展开 `groupId`）/ `wait`（最高超时 `295_000ms`）/ `read_mailbox` / `delegate_router`，内置深度与 `visitedRouterIds` 防环机制。 |
-| `hook-engine.ts`（`RouterHookEngine`） | 统一执行 **8 个 `RouterHookPoint`**（`router:before-trigger`、`router:before-route`、`router:before-dispatch`、`router:after-dispatch`、`router:after-run`、`router:on-error`、`router:before-command`、`router:after-command`），支持返回 `'continue' \| 'drop' \| 'block'` 或补丁对象，并在查看器内动态启停。 |
+| `service.ts` / `store.ts` | 管理路由配置（含默认搜索路由 `router-search-default` 与两级子路由 `parentRouterId` / 软归档 `archived` / `statusBrief`）、触发器实例与跨会话派发记录持久化；统一通过 `isRouterEffectivelyEnabled` / `assertRouterOperational` 守卫全部 12 处入口，并支持 `stopSessionRuntime` / `archivingRouterIds` 6 步软归档与 `restoreSubrouter` 收敛恢复。 |
+| `scope-guard.ts`（`ScopeGuard`） | 基于 `realpath` 进行工作区根目录与路径包含硬校验（`isPathWithinBase`），并在全部 5 处方法与 `isUngroupedAllowed` 对子路由实时叠加父路由作用域交集。 |
+| `comm-bus.ts`（`AgentCommBus`） | 跨会话/跨路由通信总线，支持 `ask` / `send` / `broadcast`（可展开 `groupId`）/ `wait`（最高超时 `295_000ms`）/ `read_mailbox` / `delegate_router`（父→子自动放行）与子→父专属 `report` / `ask-parent`，内置 `visitedRouterIds` 防环与动态 `maxDelegationDepth` 上限。 |
+| `hook-engine.ts`（`RouterHookEngine`） | 统一执行 **8 个 `RouterHookPoint`**（`router:before-trigger`、`router:before-route`、`router:before-dispatch`、`router:after-dispatch`、`router:after-run`、`router:on-error`、`router:before-command`、`router:after-command`），并导出 `renderUntrustedMailboxPrompt` / `renderUntrustedDelegationPrompt` 随机 Nonce 围栏。 |
 | `memory-distiller.ts` | 在 `/new`、`/clear` 或侧栏新建路由会话时后台异步蒸馏路由长期记忆（LLM 超时 `15_000ms`，转录上限 `12_000` 字符，摘要上限 `2_000` 字符），新会话首轮发送前经 `4_000ms` 就绪屏障（`DISTILL_BARRIER_TIMEOUT_MS`）自动注入最新记忆。 |
-| `skill-registry.ts` + `skills/builtin-skills.ts` | 渐进式技能系统，合并内置 8 项 `BUILTIN_ROUTER_SKILLS`（`guide-router-workspace`、`guide-router-comm`、`guide-router-triggers`、`guide-plugin-development`、`guide-relay-deploy`、`guide-desktop-windows`、`guide-widgets-memory`、`guide-mcp-plugins`）与 `userdata/agent/skills/` 自定义 `SKILL.md` 热加载（单文件上限 `64 KiB`、常驻上限 `8000` 字符）。 |
+| `skill-registry.ts` + `skills/builtin-skills.ts` | 渐进式技能系统，合并内置 8 项 `BUILTIN_ROUTER_SKILLS`（`guide-router-workspace`、`guide-router-comm`、`guide-router-triggers`、`guide-plugin-development`、`guide-relay-deploy`、`guide-desktop-windows`、`guide-widgets-memory`、`guide-mcp-plugins`）与 `userdata/agent/skills/` 自定义 `SKILL.md` 热加载（单文件上限 `64 KiB`、常驻上限 `8000` 字符）；对子路由同步按 `parentToolPolicy` 交集过滤。 |
 | `trigger-registry.ts` + `triggers/*` | 管理内置 `git.local`（`git-local.ts`）与 `github.repo`（`github-repo.ts`）触发器，并对接 `SandboxHostService` 支持沙箱插件通过 `router.emitTrigger` / `reportTriggerProgress` / `onTriggerCommand` 双向接入。 |
-| `router-tools.ts` | 注册 38 项 `router.*` 工具：`router.workspace.*`（5）、`router.subagent.list`、`router.runtime.list`、`router.session.*`（12，含 `create_group`/`add_agent`/`list_agents`/`archive_agent`/`restore_agent`/`relay`）、`router.comm.*`（6）、`router.trigger.*`（7）、`router.approval.list`、`router.notify.*`（3）、`router.skill.*`（2）。 |
+| `router-tools.ts` | 注册 48 项 `router.*` 工具：`router.workspace.*`（5）、`router.subagent.list`、`router.runtime.list`、`router.session.*`（12，含 `create_group`/`add_agent`/`list_agents`/`archive_agent`/`restore_agent`/`relay`）、`router.comm.*`（6）、`router.trigger.*`（7）、`router.approval.list`、`router.notify.*`（3）、`router.skill.*`（2）、`router.subrouter.*`（7：`create`/`list`/`inspect`/`update`/`toggle`/`archive`/`restore`）、`router.parent.*`（2：`report`/`ask`）与 `router.status.set`（1）。 |
+| `router-tree.ts` | 零 DOM / 零 `node:*` 纯逻辑模块（桌面、移动端与单测共用），提供 `buildRouterTree`、`getSubrouterAlertTone` 与 5 级优先 `formatRouterBriefLine`。 |
 
 ---
 
@@ -191,10 +192,12 @@ packages/builtin-plugins/src/
 
 对应智能优先模式中的 `DeckPhase: 'router-viewer'`：
 
-- **`RouterViewerPanel.tsx`**：展示右侧路由队列与左侧三轨视图（`Hook` · `Working Agent` · `Progress`），随 `pagerSide` 自动镜像。
-- **`RouterConnectors.tsx`**：绘制路由节点与三轨条目的动态 SVG 贝塞尔连线。
-- **`keyboard-nav.ts`**：纯状态机驱动 `routers` 与 `lanes` 两区之间的上下左右、展开与抽屉键盘导航，默认工作会话过滤优先展示 `running` / `waiting-approval` / `queued`。
+- **`RouterViewerPanel.tsx`**：展示右侧两级路由队列（顶层 `rounded-lg p-3` 默认折叠 + `[N 子]` 告警点 + 单行简要情况行，展开子路由 `rounded-md` 树形引导线与「已归档子路由 (N)」折叠分组）与左侧三轨视图（`Hook` · `Working Agent` 含「受控子路由」摘要条 · `Progress`），顶栏支持 `父路由 › 子路由` 面包屑，`o` 键异步调 `router.ensureSession`。运行态统一 `--desk-info`。
+- **`RouterConnectors.tsx`**：绘制路由节点与三轨条目的动态 SVG 贝塞尔连线，支持 `layoutVersion` 显式重算展开/收起后的路径。
+- **`keyboard-nav.ts`**：纯状态机驱动 `routers` 与 `lanes` 两区导航，支持 `archived-group:<parentId>` 伪节点、`Space`/`Enter` 展开收起、折叠父节点自动回落 `selectedRouterId` 以及轨道 ② `child-router` 游标（`select-router` effect）。
 - **`detail-renderer-registry.ts` & `ProgressDetailBlocks.tsx`**：支持 **L1** 声明式 `TriggerDetailBlock` 与 **L2** `IframeSlot` 插件自定义详情槽位（`resolveProgressCustomViewSpec`）。
+
+聊天左侧栏 **`WorkspaceSidebar.tsx`**（配合 `AgentPanel.tsx` 消费轻量 `router.getStatus()` + `300ms` 防抖 `router:status`）与 **`SessionSwitcherModal.tsx`** 同步支持两级路由树展开持久化、底部 `已归档` 去重、已归档子路由只读横幅与空历史占位卡。
 
 ---
 
@@ -207,7 +210,9 @@ packages/builtin-plugins/src/
 - [`../14-路由Agent技能系统与工具使用指引.md`](../14-路由Agent技能系统与工具使用指引.md)
 - [`../16-会话多Agent页签与路由协同管理.md`](../16-会话多Agent页签与路由协同管理.md)
 - [`../20-聊天界面Agent动态分栏展示方案.md`](../20-聊天界面Agent动态分栏展示方案.md)
+- [`../22-子路由编排与层级通信方案.md`](../22-子路由编排与层级通信方案.md)
 - [`../../tests/phase9-agent.test.ts`](../../tests/phase9-agent.test.ts)
+- [`../../tests/phase35-subrouters.test.ts`](../../tests/phase35-subrouters.test.ts)
 - [`../../tests/phase33-session-dynamic-panes.test.ts`](../../tests/phase33-session-dynamic-panes.test.ts)
 - [`../../tests/phase13-agent-router.test.ts`](../../tests/phase13-agent-router.test.ts)
 - [`../../tests/phase16-router-viewer.test.ts`](../../tests/phase16-router-viewer.test.ts)

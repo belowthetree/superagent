@@ -119,11 +119,14 @@ packages/builtin-plugins/src/plugin-remote-bridge/
 - **会话动态分栏 11 项 RPC 白名单（均无需 `desktop.control`，按 `assertSessionKindPermission` 路由）**：
   - 读（`sessions.read` / `router.read` · 3 项）：`agent.listSessionPanes`、`agent.getSessionPane`（强制 `PANE_REMOTE_BUDGET_BYTES = 512 KiB` 裁剪与 `fileIndex` 分片）、`agent.readPaneAsset`（`maxEdgePx` 钳制 `[64, 1600]`，经 `HostRuntimeDeps.resizeImageForRemote` 降采样，小 GIF/透明 PNG `<= ~900 KiB` 零重编码保真）。
   - 写（`sessions.write` / `router.operate` · 8 项）：`agent.openSessionPane`（经 `SessionPaneOpenInputSchema` 校验）、`agent.openSessionFilePane`（服务端 `ScopeGuard` 校验工作区边界，越界拒收 `PATH_OUT_OF_WORKSPACE`）、`agent.closeSessionPane`、`agent.closeAllSessionPanes`、`agent.reorderSessionPanes`、`agent.refreshSessionPane`（服务端污点校验，拒读透传 `UNTRUSTED_LOCAL_READ_FORBIDDEN`）、`agent.setSessionPanePinned`、`agent.restoreSessionPane`；`getSessionPane`、`readPaneAsset` 与 `refreshSessionPane` 继续硬拒客户端传入 `path`/`filePath`/`cwd`/`workspacePath`/`rootPath`。
+- **子路由编排 5 项 RPC 白名单与只读守卫（Phase 35）**：
+  - 读（`router.read`）：`router.listRouterSessions`。
+  - 写（`router.operate`）：`router.ensureSession`、`router.archiveSubrouter`、`router.restoreSubrouter`（经 `RestoreSubrouterInputSchema` 校验并透传 `clampToParent` / `scope` / `toolPolicy` / `approvalPolicy` / `limits`）、`router.setStatusBrief`；`router.archiveSession` 增加所属路由只读守卫，当目标会话归属 `archived: true` 子路由时拒返 `SUBROUTER_ARCHIVED`。
 - **设备吊销**：撤销已配对设备时以关闭码 `DEVICE_REVOKED_CLOSE_CODE = 4001` 立即断开活跃会话；鉴权超时为 `15_000ms`。
 
 ### 状态投影与性能控制
 
-- **`directory-aggregator.ts`**：监听 `agent:*`、`router:*`、`notifications:state` 等事件，在 `service.ts` 内以 `150ms` 节流推送工作区、会话组（复用了 `buildSidebarSessionItems`、`RemoteSessionSummary.openPaneCount?`）、路由条目与通知计数。
+- **`directory-aggregator.ts`**：监听 `agent:*`、`router:*`、`notifications:state` 等事件，在 `service.ts` 内以 `150ms` 节流推送工作区、会话组（复用了 `buildSidebarSessionItems`、`RemoteSessionSummary.openPaneCount?`）、路由条目（`routers[].summary` 直接透传 `parentRouterId`、`parentRouterName`、`archived`、`archivedAt`、`effectiveEnabled`、`childRouterIds` / 计数、`selfRunStatus`、`statusBrief` 与 `lastSessionPreview`）与通知计数。
 - **`timeline-projector.ts`**：
   - 字节预算裁剪：`TOOL_CALL_BUDGET_BYTES = 64 KiB`、`MESSAGE_BUDGET_BYTES = 256 KiB`、`EVENT_BUDGET_BYTES = 256 KiB`、`PANE_REMOTE_BUDGET_BYTES = 512 KiB`、`TIMELINE_FETCH_BUDGET_BYTES = 1 MiB`（单次 `timeline.fetch` 总消息预算，严格低于 Relay 2 MiB 单帧硬上限）。
   - `StreamEventCoalescer` & `PaneEventCoalescer`：以 `48ms` 窗口合并流式增量与分栏 `appendDelta` 事件（分栏超 `256 KiB` 降级 `payloadDeferred: true`）；`TimelineProjector.fetch` 在 `freshness: 'current'` 与 `'behind'` 双分支均并行附带 `panes?` / `recentlyClosedPanes?`。
@@ -145,3 +148,4 @@ packages/builtin-plugins/src/plugin-remote-bridge/
 - [`../../tests/phase32-remote-relay.test.ts`](../../tests/phase32-remote-relay.test.ts)
 - [`../../tests/phase32-remote-bridge.test.ts`](../../tests/phase32-remote-bridge.test.ts)
 - [`../../tests/phase33-session-dynamic-panes.test.ts`](../../tests/phase33-session-dynamic-panes.test.ts)
+- [`../../tests/phase35-subrouters.test.ts`](../../tests/phase35-subrouters.test.ts)

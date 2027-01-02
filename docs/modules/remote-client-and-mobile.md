@@ -89,6 +89,7 @@ packages/mobile-app/
 3. **明文网络围栏（`network-policy.ts` & `SuperagentNetworkPolicy.kt`）**：仅对 `localhost`、`::1`、`.local` / `.lan` / `.home.arpa` / `.ts.net`、RFC1918 局域网与 Tailscale CGNAT 等私有地址放行 `ws://` / `http://`（应用层载荷始终经 Noise `NK` 端到端加密）。
 4. **本地保活与通知（`SuperagentKeepAliveService.kt` / `SuperagentForegroundBridgePlugin.kt`）**：不依赖 FCM，通过可选前台 `dataSync` 服务与本地高优通知支持离座审批提醒；`MainActivity.kt` 同时支持扫码或 `superagent://` DeepLink 直达配对/会话。
 5. **移动端动态分栏抽屉与返回栈（`MobilePaneDrawer.tsx`、`ChatScreen.tsx`、`MobileMarkdown.tsx`、`ToolCallCard.tsx`、`native-bridge.ts`）**：`ChatScreen` 维护 `sessionIdRef` 与显式徽标空值分层（防多页签切换异步串栏及 `0 || openPaneCount` 遮蔽恢复入口），顶栏右侧常驻分栏触发按钮（`data-mobile-pane-trigger="true"`，活跃分栏 `> 0` 时展示数量徽标，全关且有可恢复历史时额外显示恢复入口）；同时支持点击 `MobileMarkdown` 中的安全文件链接/行内代码路径与 `ToolCallCard` 中的文件路径/Diff 按钮主动打开分栏；`MobilePaneDrawer` 空态与顶部 `+`（`data-mobile-pane-add="true"`）均内置快速打开启动器（`data-mobile-pane-launcher="true"`，调用 `agent.suggestFiles` 检索工作区文件并支持一键打开 Git 工作区/暂存区 Diff）；抽屉 CSS `.m-drawer` 封装于 `@layer components` 并严格走 `--desk-*` token，透传 `onSubscribePaneEvent` 原地消费 `appendDelta`（`markdown`/`code` 零全量 RPC）、按 `${sessionId}\0${paneId}` 在途去重并实施单调 `revision` 守卫；内容区各子组件按 `${sessionId}:${id}` key 重置局部状态，支持 `markdown`（支持 `filePath` 来源刷新、经 `MobileMarkdown` + 不可信外链图 `urlTransform` 拦截，零 `mermaid` 依赖）、`image`（画廊最大并发 `<= 2`、缩略图 `maxEdgePx: 320`、预览/对比 `maxEdgePx: 1600`、纯色底切换与 Blob URL 回收）、`diff`/`code`（仅从 `@superagent/shared` 复用 `session-pane-diff.ts`，初始遵循 `viewMode ?? 'unified'` 并支持 `fileIndex` 懒加载）与 `structured`（JSON/表格/日志）。`resolveMobileBackAction` 接入返回栈优先级：`close-pair-modal` > `close-pane-image-preview` > `close-pane-drawer` > `exit-chat` > `exit-router` > `minimize-app`。
+6. **子路由层级展示与已归档只读保护（Phase 35）**：`RoutersTab` 直接从 `@superagent/agent-core/router-tree` 复用 `buildRouterTree` / `formatRouterBriefLine` / `getSubrouterAlertTone`，默认折叠展示两级路由树、单行简要情况与「已归档子路由 (N)」；`RouterDetailScreen` 支持父路由面包屑跳转、`statusBrief` 展示、已归档只读横幅与 `{ clampToParent: true }` 恢复并禁用变更操作；`ChatScreen` 检测所属子路由 `archived: true` 时禁用输入/选图/发送并硬拦 `handleSend`，提供只读横幅与恢复入口。
 
 ---
 
@@ -106,3 +107,4 @@ packages/mobile-app/
 - [`../../tests/phase32-remote-client.test.ts`](../../tests/phase32-remote-client.test.ts)
 - [`../../tests/phase32-mobile-app.test.ts`](../../tests/phase32-mobile-app.test.ts)
 - [`../../tests/phase33-session-dynamic-panes.test.ts`](../../tests/phase33-session-dynamic-panes.test.ts)
+- [`../../tests/phase35-subrouters.test.ts`](../../tests/phase35-subrouters.test.ts)
