@@ -18,6 +18,9 @@ import {
   safeMarkdownUrlTransform,
   type MarkdownCodeBlockRenderContext,
 } from '../MarkdownMessage'
+import { isMermaidCodeLanguage, isTrailingMermaidFenceUnclosed } from '../markdown-plugins'
+
+export { isTrailingMermaidFenceUnclosed }
 
 const LazyMermaidBlockView = React.lazy(() => import('./MermaidBlockView'))
 const mdLowlight = createLowlight(lowlightCommon)
@@ -56,40 +59,6 @@ export function extractMarkdownHeadings(markdown: string): MarkdownHeadingItem[]
     level,
     text,
   }))
-}
-
-export function isTrailingMermaidFenceUnclosed(markdown: string, blockCode: string): boolean {
-  if (!markdown) return false
-  const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
-  let inMermaid = false
-  let fenceChar: '`' | '~' = '`'
-  let fenceLen = 0
-  let buf: string[] = []
-  let lastUnclosedBody: string | null = null
-
-  for (const line of lines) {
-    if (inMermaid) {
-      const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`)
-      if (closeRe.test(line)) {
-        inMermaid = false
-        buf = []
-      } else {
-        buf.push(line)
-      }
-      continue
-    }
-    const openMatch = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*mermaid\b/i.exec(line)
-    if (openMatch) {
-      inMermaid = true
-      fenceChar = openMatch[1][0] as '`' | '~'
-      fenceLen = openMatch[1].length
-      buf = []
-    }
-  }
-  if (inMermaid) {
-    lastUnclosedBody = buf.join('\n').replace(/\n$/, '')
-  }
-  return lastUnclosedBody !== null && lastUnclosedBody === blockCode.replace(/\n$/, '')
 }
 
 function renderTokensWithSearch(
@@ -345,7 +314,7 @@ const MarkdownPaneViewInner: React.FC<MarkdownPaneViewProps> = ({
 
   const renderCodeBlock = useCallback(
     (ctx: MarkdownCodeBlockRenderContext) => {
-      if (ctx.lang.toLowerCase() !== 'mermaid') {
+      if (!isMermaidCodeLanguage(ctx.lang)) {
         return ctx.defaultRender()
       }
       const unclosed = isStreaming

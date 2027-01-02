@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Code2, Copy, Eye, Minus, Plus, RotateCcw } from 'lucide-react'
+import { Check, Code2, Copy, Eye, Minus, PanelRight, Plus, RotateCcw } from 'lucide-react'
 import {
   MAX_PANE_MERMAID_CHARS,
   MAX_PANE_MERMAID_CHARS_UNTRUSTED,
   THEME_PRESETS,
+  isDarkThemePreset,
   type ThemePresetId,
 } from '@superagent/shared'
 import { useI18n } from '../../i18n'
@@ -346,7 +347,8 @@ function readCurrentThemePresetId(): ThemePresetId {
 
 export function buildMermaidThemeConfig(presetId?: ThemePresetId): {
   presetId: ThemePresetId
-  themeVariables: Record<string, string>
+  darkMode: boolean
+  themeVariables: Record<string, unknown>
 } {
   const resolvedPreset = presetId ?? readCurrentThemePresetId()
   const preset = THEME_PRESETS[resolvedPreset]
@@ -365,13 +367,20 @@ export function buildMermaidThemeConfig(presetId?: ThemePresetId): {
   const textPrimary = readVar('--desk-text-primary')
   const textSecondary = readVar('--desk-text-secondary')
   const accent = readVar('--desk-accent')
+  const accentSoft = readVar('--desk-accent-soft')
   const info = readVar('--desk-info')
   const infoSoft = readVar('--desk-info-soft')
+  const success = readVar('--desk-success')
+  const successSoft = readVar('--desk-success-soft')
+  const warning = readVar('--desk-warning')
   const warningSoft = readVar('--desk-warning-soft')
+  const danger = readVar('--desk-danger')
+  const dangerSoft = readVar('--desk-danger-soft')
   const fontFamily = readVar('--desk-font-family')
 
   return {
     presetId: resolvedPreset,
+    darkMode: isDarkThemePreset(resolvedPreset),
     themeVariables: {
       fontFamily,
       background: bgSurface,
@@ -400,6 +409,30 @@ export function buildMermaidThemeConfig(presetId?: ThemePresetId): {
       noteTextColor: textPrimary,
       noteBorderColor: borderStrong,
       accentColor: accent,
+      pie1: infoSoft,
+      pie2: successSoft,
+      pie3: warningSoft,
+      pie4: dangerSoft,
+      pie5: accentSoft,
+      pie6: bgControl,
+      pieStrokeColor: borderStrong,
+      pieOuterStrokeColor: borderStrong,
+      pieSectionTextColor: textPrimary,
+      pieTitleTextColor: textPrimary,
+      pieLegendTextColor: textPrimary,
+      xyChart: {
+        backgroundColor: bgSurface,
+        titleColor: textPrimary,
+        xAxisTitleColor: textPrimary,
+        xAxisLabelColor: textSecondary,
+        xAxisTickColor: borderStrong,
+        xAxisLineColor: borderStrong,
+        yAxisTitleColor: textPrimary,
+        yAxisLabelColor: textSecondary,
+        yAxisTickColor: borderStrong,
+        yAxisLineColor: borderStrong,
+        plotColorPalette: [info, success, warning, danger, accent].join(','),
+      },
     },
   }
 }
@@ -409,15 +442,52 @@ export interface MermaidBlockViewProps {
   unclosed?: boolean
   untrusted?: boolean
   onCopyText?: (text: string) => Promise<void> | void
+  onOpenInPane?: () => void
 }
 
+const MERMAID_SVG_CACHE_MAX = 64
+const mermaidSvgCache = new Map<string, string>()
+let mermaidRenderQueue: Promise<unknown> = Promise.resolve()
 let mermaidSeq = 0
+
+function getCachedMermaidSvg(cacheKey: string): string | undefined {
+  const hit = mermaidSvgCache.get(cacheKey)
+  if (hit === undefined) return undefined
+  mermaidSvgCache.delete(cacheKey)
+  mermaidSvgCache.set(cacheKey, hit)
+  return hit
+}
+
+function setCachedMermaidSvg(cacheKey: string, svg: string): void {
+  if (!svg) return
+  if (mermaidSvgCache.has(cacheKey)) {
+    mermaidSvgCache.delete(cacheKey)
+  } else if (mermaidSvgCache.size >= MERMAID_SVG_CACHE_MAX) {
+    const oldestKey = mermaidSvgCache.keys().next().value
+    if (oldestKey !== undefined) mermaidSvgCache.delete(oldestKey)
+  }
+  mermaidSvgCache.set(cacheKey, svg)
+}
+
+function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
+  const result = mermaidRenderQueue.then(task, task)
+  mermaidRenderQueue = result.then(
+    () => undefined,
+    () => undefined
+  )
+  return result
+}
+
+export function clearMermaidSvgCacheForTesting(): void {
+  mermaidSvgCache.clear()
+}
 
 export const MermaidBlockView: React.FC<MermaidBlockViewProps> = ({
   code,
   unclosed = false,
   untrusted = false,
   onCopyText,
+  onOpenInPane,
 }) => {
   const { l, t } = useI18n()
   const [svgNode, setSvgNode] = useState<React.ReactElement | null>(null)
@@ -455,25 +525,47 @@ export const MermaidBlockView: React.FC<MermaidBlockViewProps> = ({
       setRenderError(null)
       return
     }
+    const currentPreset = readCurrentThemePresetId()
+    const cacheKey = `${currentPreset}\0${code}`
+    const cachedSvg = getCachedMermaidSvg(cacheKey)
+    if (cachedSvg) {
+      const safeElement = sanitizeMermaidSvgToReact(cachedSvg)
+      if (safeElement) {
+        setSvgNode(safeElement)
+        setRenderError(null)
+        return
+      }
+      mermaidSvgCache.delete(cacheKey)
+    }
     let cancelled = false
     const run = async () => {
       try {
-        const mod = await import('mermaid')
-        const mermaid = mod.default
-        if (cancelled) return
-        const { themeVariables } = buildMermaidThemeConfig()
-        // Mermaid v13 已移除 htmlLabels 选项并默认纯 SVG 渲染（仍叠加 DOMParser 白名单防线）
-        mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: 'strict',
-          suppressErrorRendering: true,
-          theme: 'base',
-          themeVariables,
+        const svg = await enqueueMermaidRender(async () => {
+          if (cancelled) return ''
+          const queuedHit = getCachedMermaidSvg(cacheKey)
+          if (queuedHit) return queuedHit
+          const mod = await import('mermaid')
+          const mermaid = mod.default
+          if (cancelled) return ''
+          const { darkMode, themeVariables } = buildMermaidThemeConfig(currentPreset)
+          // Mermaid v13 已移除 htmlLabels 选项并默认纯 SVG 渲染（仍叠加 DOMParser 白名单防线）
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: 'strict',
+            suppressErrorRendering: true,
+            theme: 'base',
+            darkMode,
+            themeVariables,
+          })
+          mermaidSeq += 1
+          const renderId = `sa-mermaid-${Date.now().toString(36)}-${mermaidSeq}`
+          const rendered = await mermaid.render(renderId, code)
+          if (rendered.svg) {
+            setCachedMermaidSvg(cacheKey, rendered.svg)
+          }
+          return rendered.svg
         })
-        mermaidSeq += 1
-        const renderId = `sa-mermaid-${Date.now().toString(36)}-${mermaidSeq}`
-        const { svg } = await mermaid.render(renderId, code)
-        if (cancelled) return
+        if (cancelled || !svg) return
         const safeElement = sanitizeMermaidSvgToReact(svg)
         if (!safeElement) {
           setSvgNode(null)
@@ -593,6 +685,19 @@ export const MermaidBlockView: React.FC<MermaidBlockViewProps> = ({
                 <RotateCcw size={11} />
               </button>
             </>
+          )}
+          {onOpenInPane && (
+            <button
+              type="button"
+              data-code-open-pane="true"
+              onClick={onOpenInPane}
+              aria-label={l('在分栏中打开图表', 'Open diagram in pane')}
+              title={l('在分栏中打开', 'Open in pane')}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs cursor-pointer hover:opacity-80"
+            >
+              <PanelRight size={11} />
+              <span>{l('分栏', 'Pane')}</span>
+            </button>
           )}
           {!degraded && (
             <button

@@ -102,10 +102,16 @@ async function loadPaneUiModules() {
   ])
   return {
     I18nProvider: i18n.I18nProvider as React.FC<{ locale: string; children?: React.ReactNode }>,
-    MermaidBlockView: mermaidMod.MermaidBlockView as React.FC<{ code: string; unclosed?: boolean; untrusted?: boolean }>,
+    MermaidBlockView: mermaidMod.MermaidBlockView as React.FC<{
+      code: string
+      unclosed?: boolean
+      untrusted?: boolean
+      onOpenInPane?: () => void
+    }>,
     buildMermaidThemeConfig: mermaidMod.buildMermaidThemeConfig as (presetId?: 'flat-light' | 'flat-dark') => {
       presetId: string
-      themeVariables: Record<string, string>
+      darkMode: boolean
+      themeVariables: Record<string, unknown>
     },
     sanitizeMermaidSvgToReact: mermaidMod.sanitizeMermaidSvgToReact as (
       svg: string,
@@ -3860,5 +3866,228 @@ describe('Phase 33.4–33.5: 远程网桥 ACL、降采样 DI、事件路由与�
     expect(mobileDrawerSrc).not.toContain('MOBILE_LANG_ALIASES')
     expect(mobileDrawerSrc).not.toContain('function resolveLang(')
     expect(workspaceSrc).not.toContain('const renderSlot =')
+  })
+
+  it('Agent 聊天输出内联 Mermaid 支持：语言别名、嵌套未闭合检测、安全围栏包裹、双主题图表配色、分栏打开与拆包隔离', async () => {
+    const { I18nProvider, MermaidBlockView, buildMermaidThemeConfig } = await loadPaneUiModules()
+    const mdPluginsPath: string = '../packages/builtin-plugins/src/plugin-agent/markdown-plugins.ts'
+    const mdMsgPath: string = '../packages/builtin-plugins/src/plugin-agent/MarkdownMessage.tsx'
+    const streamPath: string = '../packages/builtin-plugins/src/plugin-agent/ConversationStream.tsx'
+
+    const [mdPlugins, mdMsgMod, streamMod] = await Promise.all([
+      import(mdPluginsPath),
+      import(mdMsgPath),
+      import(streamPath),
+    ])
+    const {
+      isMermaidCodeLanguage,
+      isTrailingMermaidFenceUnclosed,
+      wrapCodeInMarkdownFence,
+    } = mdPlugins as {
+      isMermaidCodeLanguage: (lang?: string) => boolean
+      isTrailingMermaidFenceUnclosed: (md: string, blockCode: string) => boolean
+      wrapCodeInMarkdownFence: (lang: string, code: string) => string
+    }
+    const { MarkdownMessage } = mdMsgMod as {
+      MarkdownMessage: React.FC<{
+        content: string
+        streaming?: boolean
+        renderCodeBlock?: (ctx: {
+          lang: string
+          rawCode: string
+          unclosed?: boolean
+          defaultRender: () => React.ReactNode
+        }) => React.ReactNode
+      }>
+    }
+    const { ConversationStream } = streamMod as {
+      ConversationStream: React.FC<Record<string, unknown>>
+    }
+
+    // 1. 语言识别与围栏包裹
+    expect(isMermaidCodeLanguage('mermaid')).toBe(true)
+    expect(isMermaidCodeLanguage('MERMAID')).toBe(true)
+    expect(isMermaidCodeLanguage('mmd')).toBe(true)
+    expect(isMermaidCodeLanguage('ts')).toBe(false)
+    expect(isMermaidCodeLanguage('')).toBe(false)
+    expect(wrapCodeInMarkdownFence('mermaid', 'flowchart LR\n  A-->B')).toBe(
+      '```mermaid\nflowchart LR\n  A-->B\n```'
+    )
+    expect(wrapCodeInMarkdownFence('mermaid', 'note "```nested```"\nA-->B')).toBe(
+      '````mermaid\nnote "```nested```"\nA-->B\n````'
+    )
+
+    // 2. 嵌套围栏与多块未闭合检测
+    expect(
+      isTrailingMermaidFenceUnclosed('````md\n```mermaid\nA-->B\n````', 'A-->B')
+    ).toBe(false)
+    expect(
+      isTrailingMermaidFenceUnclosed('```mmd\nA-->B', 'A-->B')
+    ).toBe(true)
+    expect(
+      isTrailingMermaidFenceUnclosed(
+        '```mermaid\nA-->B\n```\n\n```mermaid\nC-->D',
+        'A-->B'
+      )
+    ).toBe(false)
+    expect(
+      isTrailingMermaidFenceUnclosed(
+        '```mermaid\nA-->B\n```\n\n```mermaid\nC-->D',
+        'C-->D'
+      )
+    ).toBe(true)
+
+    // 3. 浅/深双主题图表变量（pie / xyChart / darkMode）零硬编码
+    const lightCfg = buildMermaidThemeConfig('flat-light')
+    const darkCfg = buildMermaidThemeConfig('flat-dark')
+    expect(lightCfg.darkMode).toBe(false)
+    expect(darkCfg.darkMode).toBe(true)
+    expect(lightCfg.themeVariables.pie1).toBe(THEME_PRESETS['flat-light']['--desk-info-soft'])
+    expect(darkCfg.themeVariables.pie1).toBe(THEME_PRESETS['flat-dark']['--desk-info-soft'])
+    const lightXy = lightCfg.themeVariables.xyChart as Record<string, string>
+    const darkXy = darkCfg.themeVariables.xyChart as Record<string, string>
+    expect(lightXy.backgroundColor).toBe(THEME_PRESETS['flat-light']['--desk-bg-surface'])
+    expect(darkXy.backgroundColor).toBe(THEME_PRESETS['flat-dark']['--desk-bg-surface'])
+    expect(lightXy.plotColorPalette).toContain(THEME_PRESETS['flat-light']['--desk-info'])
+
+    // 4. MermaidBlockView 支持 onOpenInPane 渲染「分栏」按钮
+    const openPaneHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(MermaidBlockView, {
+          code: 'flowchart LR\n  A-->B',
+          unclosed: true,
+          onOpenInPane: () => undefined,
+        })
+      )
+    )
+    expect(openPaneHtml).toContain('data-code-open-pane="true"')
+    expect(openPaneHtml).toContain('在分栏中打开图表')
+
+    // 5. MarkdownMessage 流式透传 unclosed：已闭合块 false，末尾未闭合块 true，终态全 false
+    const streamDoc = [
+      '前导说明文字用于保证段落完整展示。'.repeat(6),
+      '```mermaid\nflowchart LR\n  A-->B\n```',
+      '中间说明文字用于测试多图表混合流式输出。'.repeat(6),
+      '```mmd\npie title Demo\n  "A" : 10',
+    ].join('\n\n')
+    const seenStreaming: Array<{ lang: string; unclosed?: boolean }> = []
+    renderToStaticMarkup(
+      React.createElement(MarkdownMessage, {
+        content: streamDoc,
+        streaming: true,
+        renderCodeBlock: (ctx) => {
+          seenStreaming.push({ lang: ctx.lang, unclosed: ctx.unclosed })
+          return ctx.defaultRender()
+        },
+      })
+    )
+    expect(seenStreaming).toEqual([
+      { lang: 'mermaid', unclosed: false },
+      { lang: 'mmd', unclosed: true },
+    ])
+
+    const seenFinal: Array<{ lang: string; unclosed?: boolean }> = []
+    renderToStaticMarkup(
+      React.createElement(MarkdownMessage, {
+        content: streamDoc,
+        streaming: false,
+        renderCodeBlock: (ctx) => {
+          seenFinal.push({ lang: ctx.lang, unclosed: ctx.unclosed })
+          return ctx.defaultRender()
+        },
+      })
+    )
+    expect(seenFinal).toEqual([
+      { lang: 'mermaid', unclosed: false },
+      { lang: 'mmd', unclosed: false },
+    ])
+
+    // 6. ConversationStream SSR 渲染含 mermaid 代码块的助手消息不抛错
+    const now = Date.now()
+    const streamHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        React.createElement(ConversationStream, {
+          activeSessionId: 'ses-mermaid',
+          messages: [
+            { id: 'u1', role: 'user', content: '画个流程图', createdAt: now - 1000 },
+            {
+              id: 'a1',
+              role: 'assistant',
+              content: '```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```',
+              createdAt: now,
+            },
+          ],
+          draft: null,
+          pendingUserMessage: null,
+          starterPrompts: [],
+          onSelectStarterPrompt: () => undefined,
+          onCopyText: () => undefined,
+          getCachedAttachmentUrl: () => undefined,
+          loadAttachmentUrl: async () => null,
+          onPreviewImage: () => undefined,
+          onOpenCodeInPane: () => undefined,
+        })
+      )
+    )
+    expect(streamHtml).toContain('flowchart LR')
+    expect(streamHtml).toContain('data-code-open-pane="true"')
+
+    // 7. 拆包隔离与源码检查
+    const [mdMsgSrc, streamSrc, panelSrc] = await Promise.all([
+      fsp.readFile(
+        path.join(process.cwd(), 'packages/builtin-plugins/src/plugin-agent/MarkdownMessage.tsx'),
+        'utf8'
+      ),
+      fsp.readFile(
+        path.join(process.cwd(), 'packages/builtin-plugins/src/plugin-agent/ConversationStream.tsx'),
+        'utf8'
+      ),
+      fsp.readFile(
+        path.join(process.cwd(), 'packages/builtin-plugins/src/plugin-agent/AgentPanel.tsx'),
+        'utf8'
+      ),
+    ])
+    expect(mdMsgSrc).not.toMatch(/from\s+['"]mermaid['"]/)
+    expect(mdMsgSrc).not.toMatch(/MermaidBlockView/)
+    expect(streamSrc).not.toMatch(/from\s+['"]mermaid['"]/)
+    expect(streamSrc).toContain("React.lazy(() => import('./panes/MermaidBlockView'))")
+    expect(panelSrc).toContain("if (isMermaidCodeLanguage(info.lang))")
+    expect(panelSrc).toContain("wrapCodeInMarkdownFence('mermaid', info.code)")
+
+    // 8. 端到端检查 mermaid@13.0.0 render() 输出与白名单约束兼容（flowchart / pie / xychart-beta）
+    const mermaidDistPath: string =
+      '../packages/builtin-plugins/node_modules/mermaid/dist/mermaid.core.mjs'
+    const mermaidMod = (await import(mermaidDistPath)) as {
+      default: {
+        initialize: (cfg: Record<string, unknown>) => void
+        render: (id: string, text: string) => Promise<{ svg: string }>
+      }
+    }
+    const mermaid = mermaidMod.default
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      suppressErrorRendering: true,
+      theme: 'base',
+      darkMode: lightCfg.darkMode,
+      themeVariables: lightCfg.themeVariables as never,
+    })
+    for (const [id, src] of [
+      ['sa-test-flow', 'flowchart LR\n  A[Start] --> B[End]'],
+      ['sa-test-pie', 'pie title Pets\n  "Dogs" : 386\n  "Cats" : 85'],
+      [
+        'sa-test-xy',
+        'xychart-beta\n  title "Sales"\n  x-axis [jan, feb, mar]\n  y-axis "Rev" 0 --> 100\n  bar [30, 50, 80]\n  line [20, 60, 75]',
+      ],
+    ] as const) {
+      const { svg } = await mermaid.render(id, src)
+      expect(svg).toContain('<svg')
+      expect(svg).not.toMatch(/<script\b/i)
+      expect(svg).not.toMatch(/<foreignObject\b/i)
+    }
   })
 })

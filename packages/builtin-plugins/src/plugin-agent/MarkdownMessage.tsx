@@ -30,8 +30,10 @@ import { useI18n } from '../i18n'
 import {
   createHastCachePlugins,
   isFenceCloseLine,
+  isMermaidCodeLanguage,
   isSafeMarkdownImageUrl,
   isSafeMarkdownLinkUrl,
+  isTrailingMermaidFenceUnclosed,
   matchFenceOpenLine,
   parseMarkdownBlocks,
   preprocessMarkdown,
@@ -60,6 +62,7 @@ export type MarkdownMessageVariant = 'default' | 'user' | 'compact'
 export interface MarkdownCodeBlockRenderContext {
   lang: string
   rawCode: string
+  unclosed?: boolean
   children: React.ReactNode
   defaultRender: () => React.ReactNode
 }
@@ -433,6 +436,7 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
   content,
   className = '',
   variant = 'default',
+  streaming = false,
   onCopyText,
   renderCodeBlock,
   urlTransform,
@@ -479,6 +483,8 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
 
   const isUser = variant === 'user'
   const isCompact = variant === 'compact'
+  const streamingWithCustomCode = Boolean(streaming && renderCodeBlock)
+  const streamingTailSource = streamingWithCustomCode ? processedContent : ''
 
   const components = useMemo<Components>(() => {
     const sizes = isCompact ? COMPACT_HEADING_FONT_SIZES : HEADING_FONT_SIZES
@@ -650,9 +656,14 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
             </CodeBlockView>
           )
           if (renderCodeBlock) {
+            const unclosed = Boolean(
+              streamingWithCustomCode &&
+                isMermaidCodeLanguage(lang) &&
+                isTrailingMermaidFenceUnclosed(streamingTailSource, rawCode)
+            )
             return (
               <>
-                {renderCodeBlock({ lang, rawCode, children: only, defaultRender })}
+                {renderCodeBlock({ lang, rawCode, unclosed, children: only, defaultRender })}
               </>
             )
           }
@@ -989,7 +1000,18 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
       em: ({ children }) => <em className="italic">{children}</em>,
       del: ({ children }) => <del className="line-through opacity-70">{children}</del>,
     }
-  }, [isUser, isCompact, l, onCopyText, renderCodeBlock, handleFragmentClick, onOpenFile, onOpenCodeInPane])
+  }, [
+    isUser,
+    isCompact,
+    l,
+    onCopyText,
+    renderCodeBlock,
+    streamingWithCustomCode,
+    streamingTailSource,
+    handleFragmentClick,
+    onOpenFile,
+    onOpenCodeInPane,
+  ])
 
   const effectiveUrlTransform = useCallback(
     (url: string, key: string): string => {
@@ -1154,6 +1176,7 @@ const StreamingAwareMarkdownMessage: React.FC<MarkdownMessageProps> = (props) =>
     content,
     className = '',
     variant = 'default',
+    streaming = false,
     onCopyText,
     renderCodeBlock,
     urlTransform,
@@ -1172,6 +1195,7 @@ const StreamingAwareMarkdownMessage: React.FC<MarkdownMessageProps> = (props) =>
           key={idx}
           content={chunk}
           variant={variant}
+          streaming={streaming && idx === chunks.length - 1}
           onCopyText={onCopyText}
           renderCodeBlock={renderCodeBlock}
           urlTransform={urlTransform}

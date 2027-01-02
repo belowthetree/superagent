@@ -190,3 +190,29 @@ export function isFocusComposerShortcutEvent(e: {
   if (e.isComposing || !e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return false
   return e.key.toLowerCase() === 'l' || e.code === 'KeyL'
 }
+
+export function isNewSessionShortcutEvent(e: {
+  key: string
+  code?: string
+  ctrlKey: boolean
+  altKey: boolean
+  metaKey: boolean
+  shiftKey?: boolean
+  isComposing?: boolean
+}): boolean {
+  if (e.isComposing || !e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return false
+  return e.key.toLowerCase() === 'n' || e.code === 'KeyN'
+}
+
+export function isAddAgentTabShortcutEvent(e: {
+  key: string
+  code?: string
+  ctrlKey: boolean
+  altKey: boolean
+  metaKey: boolean
+  shiftKey?: boolean
+  isComposing?: boolean
+}): boolean {
+  if (e.isComposing || !e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey) return false
+  return e.key.toLowerCase() === 'a' || e.code === 'KeyA'
+}

@@ -13,10 +13,12 @@ import {
   Trash2,
 } from 'lucide-react'
 import type { RemoteClientStatus, StoredHostProfile } from '@superagent/remote-client'
-import type {
-  RemainingQuotasSnapshot,
-  ThemeMode,
-  UsageOverviewSnapshot,
+import {
+  computeQuotaResetCountdown,
+  getQuotaCountdownTickMs,
+  type RemainingQuotasSnapshot,
+  type ThemeMode,
+  type UsageOverviewSnapshot,
 } from '@superagent/shared'
 import { formatChannelLabel } from '../lib/host-manager'
 import {
@@ -62,6 +64,7 @@ export const HostsTab: React.FC<HostsTabProps> = ({
 }) => {
   const [usage, setUsage] = useState<UsageOverviewSnapshot | null>(null)
   const [quotas, setQuotas] = useState<RemainingQuotasSnapshot | null>(null)
+  const [quotaNowMs, setQuotaNowMs] = useState<number>(() => Date.now())
   const [batteryOk, setBatteryOk] = useState(false)
   const [copiedDiag, setCopiedDiag] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
@@ -87,6 +90,20 @@ export const HostsTab: React.FC<HostsTabProps> = ({
   useEffect(() => {
     if (status.state === 'connected') void loadUsageAndQuotas()
   }, [status.state])
+
+  useEffect(() => {
+    if (status.state !== 'connected' || !quotas?.items.length) return
+    setQuotaNowMs(Date.now())
+  }, [status.state, quotas])
+
+  useEffect(() => {
+    if (status.state !== 'connected' || !quotas?.items.length) return
+    const allBuckets = quotas.items.flatMap((it) => it.buckets)
+    const tickMs = getQuotaCountdownTickMs(allBuckets, quotaNowMs)
+    if (tickMs === null) return
+    const timer = window.setTimeout(() => setQuotaNowMs(Date.now()), tickMs)
+    return () => window.clearTimeout(timer)
+  }, [status.state, quotas, quotaNowMs])
 
   const handleExportDiagnostics = async () => {
     const text = exportDiagnostics()
@@ -302,15 +319,56 @@ export const HostsTab: React.FC<HostsTabProps> = ({
                 </div>
               </div>
             )}
-            {(quotas?.items ?? []).map((q) => (
-              <div key={q.providerKey} className="m-card p-2 text-[length:var(--desk-fs-xs)]">
-                <div className="flex justify-between">
-                  <span className="font-medium">{q.providerLabel}</span>
-                  <span className="m-chip text-[length:var(--desk-fs-xs)]">{q.status}</span>
+            {(quotas?.items ?? []).map((q) => {
+              const countdownBuckets = q.buckets.filter((b) => Boolean(b.resetAt))
+              return (
+                <div key={q.providerKey} className="m-card p-2 text-[length:var(--desk-fs-xs)]">
+                  <div className="flex justify-between">
+                    <span className="font-medium">{q.providerLabel}</span>
+                    <span className="m-chip text-[length:var(--desk-fs-xs)]">{q.status}</span>
+                  </div>
+                  {q.summary && (
+                    <div className="mt-0.5 tabular-nums" style={{ color: 'var(--desk-text-secondary)' }}>
+                      {q.summary}
+                    </div>
+                  )}
+                  {countdownBuckets.length > 0 && (
+                    <div className="mt-1 flex flex-col gap-0.5">
+                      {countdownBuckets.map((b) => {
+                        const countdown = computeQuotaResetCountdown(b.resetAt, quotaNowMs, 'zh')
+                        if (!countdown) return null
+                        const winLabel =
+                          b.window === '5h'
+                            ? '5h'
+                            : b.window === 'weekly'
+                              ? '周'
+                              : b.window === 'monthly'
+                                ? '月'
+                                : b.label
+                        return (
+                          <div
+                            key={b.id}
+                            data-quota-reset-countdown={b.id}
+                            className="flex items-center justify-between gap-2 tabular-nums"
+                            style={{ color: 'var(--desk-text-secondary)' }}
+                          >
+                            <span className="truncate">
+                              {b.group ? `${b.group} · ` : ''}
+                              {winLabel}
+                            </span>
+                            <span className="shrink-0">
+                              {countdown.expired
+                                ? '已到刷新时间'
+                                : `${countdown.durationText}后刷新`}
+                            </span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
-                {q.summary && <div className="mt-0.5" style={{ color: 'var(--desk-text-secondary)' }}>{q.summary}</div>}
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
 

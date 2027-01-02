@@ -21,19 +21,23 @@ import {
 } from '@superagent/builtin-plugins/host'
 import {
   AcpRuntimeAdapter,
+  extractOpenCodeGoApiKey,
   parseAgyUsageQuota,
+  parseOpenCodeGoUsageQuota,
   resolveAgyQuotaInvocation,
 } from '../packages/builtin-plugins/src/plugin-agent/acp-runtime'
 import {
   CodexRuntimeAdapter,
   parseCodexRateLimitsQuota,
 } from '../packages/builtin-plugins/src/plugin-agent/codex-runtime'
-import type {
-  AgentEvent,
-  AgentExternalRuntimeConfig,
-  AgentSessionMeta,
-  LlmProviderConfig,
-  RemainingQuotasSnapshot,
+import {
+  computeQuotaResetCountdown,
+  getQuotaCountdownTickMs,
+  type AgentEvent,
+  type AgentExternalRuntimeConfig,
+  type AgentSessionMeta,
+  type LlmProviderConfig,
+  type RemainingQuotasSnapshot,
 } from '@superagent/shared'
 
 const tempDirs: string[] = []
@@ -1071,5 +1075,268 @@ describe('Phase 29: Composer sizing, mode/selection persistence, and remaining q
     expect(meterHtml).toContain('data-meter-refresh-quota="true"')
     expect(meterHtml).toContain('17.1%')
     expect(meterHtml).toContain('90.3%')
+  })
+
+  it('computes quota reset countdowns, queries OpenCode Go usage with fallback, and renders hover-safe composer buttons', async () => {
+    const baseNow = Date.parse('2027-01-02T06:00:00.000Z')
+
+    // 1. Countdown formatter & adaptive tick interval
+    expect(computeQuotaResetCountdown(undefined, baseNow)).toBeNull()
+    expect(computeQuotaResetCountdown('not-a-date', baseNow)).toBeNull()
+    expect(computeQuotaResetCountdown('2027-01-02T05:59:59.000Z', baseNow, 'zh')).toMatchObject({
+      expired: true,
+      remainingMs: 0,
+      durationText: '',
+    })
+    expect(computeQuotaResetCountdown('2027-01-02T06:00:45.000Z', baseNow, 'zh')?.durationText).toBe('45秒')
+    expect(computeQuotaResetCountdown('2027-01-02T06:00:45.000Z', baseNow, 'en')?.durationText).toBe('45s')
+    expect(computeQuotaResetCountdown('2027-01-02T06:12:05.000Z', baseNow, 'zh')?.durationText).toBe('12分5秒')
+    expect(computeQuotaResetCountdown('2027-01-02T06:12:05.000Z', baseNow, 'en')?.durationText).toBe('12m 5s')
+    expect(computeQuotaResetCountdown('2027-01-02T07:51:00.000Z', baseNow, 'zh')?.durationText).toBe('1小时51分')
+    expect(computeQuotaResetCountdown('2027-01-02T07:51:00.000Z', baseNow, 'en')?.durationText).toBe('1h 51m')
+    expect(computeQuotaResetCountdown('2027-01-04T11:00:00.000Z', baseNow, 'zh')?.durationText).toBe('2天5小时')
+    expect(computeQuotaResetCountdown('2027-01-04T11:00:00.000Z', baseNow, 'en')?.durationText).toBe('2d 5h')
+
+    expect(getQuotaCountdownTickMs([{ resetAt: '2027-01-02T05:00:00.000Z' }], baseNow)).toBeNull()
+    expect(getQuotaCountdownTickMs([{ resetAt: '2027-01-02T06:30:00.000Z' }], baseNow)).toBe(1_000)
+    expect(getQuotaCountdownTickMs([{ resetAt: '2027-01-02T09:00:00.000Z' }], baseNow)).toBe(30_000)
+
+    // 2. OpenCode Go credential extraction (prefers opencode-go over opencode)
+    expect(
+      extractOpenCodeGoApiKey({
+        opencode: { type: 'api', key: 'oc-generic' },
+        'opencode-go': { type: 'api', key: 'oc-go-preferred' },
+      })
+    ).toEqual({ key: 'oc-go-preferred', source: 'opencode-go' })
+    expect(
+      extractOpenCodeGoApiKey('[{"name":"OpenCode Go","token":"tok-arr"}]')
+    ).toEqual({ key: 'tok-arr', source: 'opencode-go' })
+    expect(
+      extractOpenCodeGoApiKey({ integrations: { opencode: { apiKey: 'oc-nested' } } })
+    ).toEqual({ key: 'oc-nested', source: 'opencode' })
+    expect(extractOpenCodeGoApiKey('not-json')).toBeNull()
+
+    // 3. OpenCode Go usage parser
+    const ocQuota = parseOpenCodeGoUsageQuota(
+      {
+        usage: {
+          rolling: { status: 'ok', percent: 30, resetsAt: '2027-01-02T08:00:00.000Z' },
+          weekly: { status: 'ok', usagePercent: 55, resetInSec: 3600 },
+          monthly: { status: 'rate-limited', resetsAt: '2027-02-01T00:00:00.000Z' },
+        },
+      },
+      { id: 'opencode', label: 'OpenCode', queriedAt: baseNow }
+    )
+    expect(ocQuota.status).toBe('ok')
+    expect(ocQuota.planType).toBe('OpenCode Go')
+    expect(ocQuota.buckets).toHaveLength(3)
+    expect(ocQuota.buckets[0]).toMatchObject({ id: 'opencode-go-5h', window: '5h', remainingPercent: 70 })
+    expect(ocQuota.buckets[1]).toMatchObject({
+      id: 'opencode-go-weekly',
+      window: 'weekly',
+      remainingPercent: 45,
+      resetAt: new Date(baseNow + 3600 * 1000).toISOString(),
+    })
+    expect(ocQuota.buckets[2]).toMatchObject({ id: 'opencode-go-monthly', window: 'monthly', remainingPercent: 0 })
+
+    // 4. OpenCode AcpRuntimeAdapter.queryQuota(): isolated missing auth, file auth + 404 fallback, CLI fallback, error redaction
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sa-p29-oc-'))
+    tempDirs.push(tmpDir)
+    const missingAuth = path.join(tmpDir, 'missing-auth.json')
+    const presentAuth = path.join(tmpDir, 'auth.json')
+    await fsp.writeFile(
+      presentAuth,
+      JSON.stringify({ 'opencode-go': { type: 'api', key: 'secret-go-key-123' } }),
+      'utf8'
+    )
+
+    const noCredAdapter = new AcpRuntimeAdapter({
+      id: 'opencode',
+      config: {
+        enabled: true,
+        protocol: 'acp',
+        label: 'OpenCode',
+        command: 'opencode',
+        args: ['acp'],
+        env: { OPENCODE_AUTH_FILE: missingAuth, OPENCODE_GO_API_KEY: '', OPENCODE_API_KEY: '' },
+      },
+      quotaRunner: async () => '',
+    })
+    expect(await noCredAdapter.queryQuota()).toBeNull()
+
+    const fetchUrls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input)
+        fetchUrls.push(url)
+        if (url === 'https://opencode.ai/zen/go/v1/usage') {
+          return new Response('not found', { status: 404 })
+        }
+        if (url === 'https://opencode.ai/inference/go/v1/usage') {
+          return new Response(
+            JSON.stringify({
+              usage: {
+                rolling: {
+                  status: 'ok',
+                  percent: 25,
+                  resetsAt: new Date(Date.now() + 2 * 3_600_000).toISOString(),
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+        return new Response('err', { status: 500 })
+      })
+    )
+    const fileAuthAdapter = new AcpRuntimeAdapter({
+      id: 'opencode',
+      config: {
+        enabled: true,
+        protocol: 'acp',
+        label: 'OpenCode',
+        command: 'opencode',
+        args: ['acp'],
+        env: { OPENCODE_AUTH_FILE: presentAuth, OPENCODE_GO_API_KEY: '', OPENCODE_API_KEY: '' },
+      },
+    })
+    const qFallback = await fileAuthAdapter.queryQuota()
+    expect(fetchUrls).toEqual([
+      'https://opencode.ai/zen/go/v1/usage',
+      'https://opencode.ai/inference/go/v1/usage',
+    ])
+    expect(qFallback?.status).toBe('ok')
+    expect(qFallback?.buckets[0]?.remainingPercent).toBe(75)
+
+    // CLI fallback + error redaction
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('boom with super-secret-cli-key')
+      })
+    )
+    const cliFallbackAdapter = new AcpRuntimeAdapter({
+      id: 'opencode',
+      config: {
+        enabled: true,
+        protocol: 'acp',
+        label: 'OpenCode',
+        command: 'opencode',
+        args: ['acp'],
+        env: { OPENCODE_AUTH_FILE: missingAuth, OPENCODE_GO_API_KEY: '', OPENCODE_API_KEY: '' },
+      },
+      quotaRunner: async (_cmd, args) => {
+        expect(args).toEqual(['auth', 'export', 'opencode-go'])
+        return JSON.stringify({ 'opencode-go': { key: 'super-secret-cli-key' } })
+      },
+    })
+    const qErr = await cliFallbackAdapter.queryQuota()
+    expect(qErr?.status).toBe('error')
+    expect(qErr?.error).toContain('[REDACTED]')
+    expect(qErr?.error).not.toContain('super-secret-cli-key')
+
+    // 5. SSR: ContextWindowMeter & AgentSettingsPanel show countdown (future & expired)
+    const futureQuota = {
+      ...ocQuota,
+      buckets: [
+        {
+          id: 'opencode-go-5h',
+          label: 'Five Hour Limit Remaining',
+          window: '5h',
+          remainingPercent: 60,
+          resetAt: new Date(Date.now() + 90 * 60_000).toISOString(),
+        },
+        {
+          id: 'agy-expired',
+          label: 'Weekly Limit Remaining',
+          window: 'weekly',
+          remainingPercent: 10,
+          resetAt: new Date(Date.now() - 60_000).toISOString(),
+        },
+      ],
+    }
+    const meterModPath = '../packages/builtin-plugins/src/plugin-agent/ContextWindowMeter.tsx'
+    const { ContextWindowMeter } = (await import(meterModPath)) as {
+      ContextWindowMeter: React.FC<{
+        usage: null
+        remainingQuota?: typeof futureQuota
+        onRefreshQuota?: () => void
+        defaultOpen?: boolean
+      }>
+    }
+    const meterHtml = renderToStaticMarkup(
+      React.createElement(ContextWindowMeter, {
+        usage: null,
+        remainingQuota: futureQuota,
+        onRefreshQuota: () => undefined,
+        defaultOpen: true,
+      })
+    )
+    expect(meterHtml).toContain('data-quota-reset-countdown="opencode-go-5h"')
+    expect(meterHtml).toContain('后刷新')
+    expect(meterHtml).toContain('data-quota-reset-countdown="agy-expired"')
+    expect(meterHtml).toContain('已到刷新时间')
+
+    const settingsModPath = '../packages/builtin-plugins/src/plugin-agent/AgentSettingsPanel.tsx'
+    const { AgentSettingsPanel } = (await import(settingsModPath)) as {
+      AgentSettingsPanel: React.FC<{
+        rpc: { invoke: () => Promise<null>; on: () => () => void }
+        initialTab?: string
+        initialRemainingQuotas?: RemainingQuotasSnapshot
+        onClose: () => void
+      }>
+    }
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(AgentSettingsPanel, {
+        rpc: { invoke: async () => null, on: () => () => undefined },
+        initialTab: 'usage',
+        initialRemainingQuotas: {
+          items: [futureQuota],
+          queriedAt: Date.now(),
+          cached: false,
+        },
+        onClose: () => undefined,
+      })
+    )
+    expect(settingsHtml).toContain('data-quota-reset-countdown="opencode-go-5h"')
+    expect(settingsHtml).toContain('后刷新（')
+    expect(settingsHtml).toContain('data-quota-reset-countdown="agy-expired"')
+    expect(settingsHtml).toContain('已到刷新时间（')
+
+    // 6. SSR: composer image / @ buttons use hover-safe token classes without inline background:transparent
+    const panelModPath = '../packages/builtin-plugins/src/plugin-agent/AgentPanel.tsx'
+    const { AgentPanel } = (await import(panelModPath)) as {
+      AgentPanel: React.FC<{
+        rpc: { invoke: () => Promise<null>; on: () => () => void }
+        onClose: () => void
+      }>
+    }
+    const panelHtml = renderToStaticMarkup(
+      React.createElement(AgentPanel, {
+        rpc: { invoke: async () => null, on: () => () => undefined },
+        onClose: () => undefined,
+      })
+    )
+    const imgMatch = panelHtml.match(/<button[^>]*data-composer-image-trigger="true"[^>]*>/)
+    const atMatch = panelHtml.match(/<button[^>]*data-composer-at-trigger="true"[^>]*>/)
+    expect(imgMatch?.[0]).toContain('enabled:hover:bg-[var(--desk-bg-hover)]')
+    expect(imgMatch?.[0]).not.toContain('background:transparent')
+    expect(atMatch?.[0]).toContain('enabled:hover:bg-[var(--desk-bg-hover)]')
+    expect(atMatch?.[0]).not.toContain('background:transparent')
+
+    const voiceBtnModPath = '../packages/builtin-plugins/src/plugin-voice/VoiceWaveButton'
+    const { VoiceWaveButton } = (await import(voiceBtnModPath)) as {
+      VoiceWaveButton: React.FC<Record<string, unknown>>
+    }
+    const voiceHtml = renderToStaticMarkup(
+      React.createElement(VoiceWaveButton, {
+        variant: 'launcher',
+        phase: 'idle',
+        onClick: () => undefined,
+      })
+    )
+    expect(voiceHtml).toContain('enabled:hover:bg-[var(--desk-bg-hover)]')
+    expect(voiceHtml).not.toContain('background:transparent')
   })
 })

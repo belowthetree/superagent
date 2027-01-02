@@ -79,7 +79,7 @@ function formatElapsed(sec: number): string {
 export const VoiceWaveButton: React.FC<VoiceWaveButtonProps> = ({
   variant,
   phase,
-  sizeDip = 36,
+  sizeDip,
   levelRef,
   elapsedSeconds = 0,
   errorMessage,
@@ -89,6 +89,7 @@ export const VoiceWaveButton: React.FC<VoiceWaveButtonProps> = ({
   onContextMenu,
   className = '',
 }) => {
+  const resolvedSizeDip = sizeDip ?? (variant === 'dock' ? 36 : 28)
   const { l } = useI18n()
   const reducedMotion = usePrefersReducedMotion()
   const barRefs = useRef<Array<HTMLSpanElement | null>>([])
@@ -160,48 +161,24 @@ export const VoiceWaveButton: React.FC<VoiceWaveButtonProps> = ({
             ? errorMessage || l('语音输入失败，点击重试或前往设置', 'Voice input failed. Click to retry or open settings.')
             : l('点击语音输入（右键取消 / 设置）', 'Click for voice input (right-click to cancel / settings)')
 
-  const colorStyle: React.CSSProperties = isRecording
-    ? {
-        background: 'var(--desk-info-soft)',
-        borderColor: 'var(--desk-info)',
-        color: 'var(--desk-info)',
-      }
+  const phaseClassName = isRecording
+    ? 'bg-[var(--desk-info-soft)] border-[var(--desk-info)] text-[var(--desk-info)]'
     : isRequesting
-      ? {
-          background: 'var(--desk-info-soft)',
-          borderColor: 'transparent',
-          color: 'var(--desk-info)',
-        }
+      ? 'bg-[var(--desk-info-soft)] border-transparent text-[var(--desk-info)]'
       : isTranscribing
-        ? {
-            background: 'var(--desk-bg-control)',
-            borderColor: 'var(--desk-border-strong)',
-            color: 'var(--desk-info)',
-          }
+        ? 'bg-[var(--desk-bg-control)] border-[var(--desk-border-strong)] text-[var(--desk-info)] enabled:hover:bg-[var(--desk-bg-hover)]'
         : isError
-          ? {
-              background: 'var(--desk-danger-soft)',
-              borderColor: 'var(--desk-danger)',
-              color: 'var(--desk-danger)',
-            }
+          ? 'bg-[var(--desk-danger-soft)] border-[var(--desk-danger)] text-[var(--desk-danger)]'
           : isUnconfigured
-            ? {
-                background: 'transparent',
-                borderColor: 'transparent',
-                color: 'var(--desk-text-tertiary)',
-              }
-            : {
-                background: 'transparent',
-                borderColor: 'transparent',
-                color: 'var(--desk-text-secondary)',
-              }
+            ? 'bg-transparent border-transparent text-[var(--desk-text-tertiary)] enabled:hover:bg-[var(--desk-bg-hover)] enabled:hover:text-[var(--desk-text-primary)]'
+            : 'bg-transparent border-transparent text-[var(--desk-text-secondary)] enabled:hover:bg-[var(--desk-bg-hover)] enabled:hover:text-[var(--desk-text-primary)]'
 
   const barHeightPx =
     variant === 'dock'
-      ? Math.max(12, Math.min(24, Math.round(sizeDip * 0.46)))
+      ? Math.max(12, Math.min(24, Math.round(resolvedSizeDip * 0.46)))
       : 16
-  const barWidthPx = variant === 'dock' ? (sizeDip >= 44 ? 2.5 : 2) : 2
-  const barGapPx = variant === 'dock' ? (sizeDip >= 44 ? 2.5 : 2) : 2
+  const barWidthPx = variant === 'dock' ? (resolvedSizeDip >= 44 ? 2.5 : 2) : 2
+  const barGapPx = variant === 'dock' ? (resolvedSizeDip >= 44 ? 2.5 : 2) : 2
 
   return (
     <button
@@ -216,10 +193,10 @@ export const VoiceWaveButton: React.FC<VoiceWaveButtonProps> = ({
       disabled={disabled}
       onClick={onClick}
       onContextMenu={onContextMenu}
-      className={`relative rounded-full border flex items-center justify-center shrink-0 cursor-pointer select-none hover:bg-[var(--desk-bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed ${className}`.trim()}
+      className={`relative rounded-full border flex items-center justify-center shrink-0 cursor-pointer select-none disabled:opacity-40 disabled:cursor-not-allowed ${phaseClassName} ${className}`.trim()}
       style={{
-        height: variant === 'dock' ? `${sizeDip}px` : '28px',
-        minWidth: variant === 'dock' ? `${sizeDip}px` : showLauncherBars ? undefined : '28px',
+        height: `${resolvedSizeDip}px`,
+        minWidth: showLauncherBars ? undefined : `${resolvedSizeDip}px`,
         paddingLeft: showLauncherBars ? '10px' : variant === 'dock' && isTranscribing ? '8px' : undefined,
         paddingRight: showLauncherBars ? '10px' : variant === 'dock' && isTranscribing ? '8px' : undefined,
         gap: showLauncherBars || isTranscribing ? '6px' : undefined,
@@ -227,11 +204,10 @@ export const VoiceWaveButton: React.FC<VoiceWaveButtonProps> = ({
         transitionDuration: 'var(--desk-duration-fast)',
         transitionTimingFunction: 'var(--desk-ease-out)',
         opacity: isRequesting && !reducedMotion ? 0.72 : 1,
-        ...colorStyle,
       }}
     >
       {isTranscribing ? (
-        <Loader2 size={variant === 'dock' ? Math.max(12, Math.round(sizeDip * 0.4)) : 13} className="animate-spin shrink-0" />
+        <Loader2 size={variant === 'dock' ? Math.max(12, Math.round(resolvedSizeDip * 0.4)) : 13} className="animate-spin shrink-0" />
       ) : (
         <span
           aria-hidden="true"

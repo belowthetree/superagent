@@ -634,6 +634,91 @@ export interface GetRemainingQuotasOptions {
   providerKey?: string
 }
 
+export interface QuotaResetCountdown {
+  resetAtMs: number
+  remainingMs: number
+  expired: boolean
+  durationText: string
+}
+
+/**
+ * 计算额度窗口重置倒计时。非法或空时间戳返回 `null`，已过期的重置时间返回 `expired: true`。
+ */
+export function computeQuotaResetCountdown(
+  resetAt: string | undefined,
+  nowMs: number = Date.now(),
+  locale: 'zh' | 'en' = 'zh'
+): QuotaResetCountdown | null {
+  if (!resetAt || typeof resetAt !== 'string') return null
+  const resetAtMs = Date.parse(resetAt.trim())
+  if (!Number.isFinite(resetAtMs)) return null
+  const diffMs = resetAtMs - nowMs
+  if (diffMs <= 0) {
+    return {
+      resetAtMs,
+      remainingMs: 0,
+      expired: true,
+      durationText: '',
+    }
+  }
+  const totalSec = Math.ceil(diffMs / 1000)
+  const days = Math.floor(totalSec / 86_400)
+  const hours = Math.floor((totalSec % 86_400) / 3_600)
+  const minutes = Math.floor((totalSec % 3_600) / 60)
+  const seconds = totalSec % 60
+
+  let durationText: string
+  if (locale === 'en') {
+    if (days > 0) {
+      durationText = `${days}d${hours > 0 ? ` ${hours}h` : ''}`
+    } else if (hours > 0) {
+      durationText = `${hours}h${minutes > 0 ? ` ${minutes}m` : ''}`
+    } else if (minutes > 0) {
+      durationText = `${minutes}m${seconds > 0 ? ` ${seconds}s` : ''}`
+    } else {
+      durationText = `${seconds}s`
+    }
+  } else {
+    if (days > 0) {
+      durationText = `${days}天${hours > 0 ? `${hours}小时` : ''}`
+    } else if (hours > 0) {
+      durationText = `${hours}小时${minutes > 0 ? `${minutes}分` : ''}`
+    } else if (minutes > 0) {
+      durationText = `${minutes}分${seconds > 0 ? `${seconds}秒` : ''}`
+    } else {
+      durationText = `${seconds}秒`
+    }
+  }
+
+  return {
+    resetAtMs,
+    remainingMs: diffMs,
+    expired: false,
+    durationText,
+  }
+}
+
+/**
+ * 依据各额度桶的剩余重置时间选择 UI 倒计时刷新周期：
+ * 1 小时内每秒刷新一次，1 小时以上每 30 秒刷新一次，无未来重置时间时返回 `null`。
+ */
+export function getQuotaCountdownTickMs(
+  buckets: readonly Pick<QuotaBucketItem, 'resetAt'>[],
+  nowMs: number = Date.now()
+): number | null {
+  let hasFuture = false
+  for (const b of buckets) {
+    if (!b?.resetAt || typeof b.resetAt !== 'string') continue
+    const resetAtMs = Date.parse(b.resetAt.trim())
+    if (!Number.isFinite(resetAtMs)) continue
+    const remainingMs = resetAtMs - nowMs
+    if (remainingMs <= 0) continue
+    hasFuture = true
+    if (remainingMs < 3_600_000) return 1_000
+  }
+  return hasFuture ? 30_000 : null
+}
+
 export interface LastComposerSelection {
   providerKind: 'llm' | 'acp'
   providerId: string

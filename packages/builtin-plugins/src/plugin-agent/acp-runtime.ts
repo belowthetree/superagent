@@ -1,6 +1,8 @@
 import crypto from 'node:crypto'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { pathToFileURL } from 'node:url'
@@ -88,6 +90,9 @@ const OPENCODE_CHILD_UPDATE_METHOD = 'opencode/session/child_update'
 const OPENCODE_CHILD_META_KEY = 'opencode/child-session'
 const OPENCODE_RETRY_META_KEY = 'opencode/retry'
 const OPENCODE_COMPACTION_META_KEY = 'opencode/compaction'
+const OPENCODE_GO_USAGE_DEFAULT_URL = 'https://opencode.ai/zen/go/v1/usage'
+const OPENCODE_GO_USAGE_FALLBACK_URL = 'https://opencode.ai/inference/go/v1/usage'
+const OPENCODE_QUOTA_TIMEOUT_MS = 10_000
 const ACP_BG_TEXT_IDLE_MS = 4_000
 const ACP_BG_STEP_IDLE_MS = 60_000
 const ACP_CHILD_PROGRESS_THROTTLE_MS = 250
@@ -1912,6 +1917,327 @@ export function parseAgyUsageQuota(
   }
 }
 
+export function resolveOpenCodeAuthExportInvocation(
+  config: AgentExternalRuntimeConfig,
+  env: NodeJS.ProcessEnv
+): { command: string; args: string[] } | null {
+  const rawCmd = config.command?.trim() ?? ''
+  if (!rawCmd) return null
+  const cmd = stripOuterQuotes(expandEnvPlaceholders(rawCmd, env).trim())
+  if (!cmd) return null
+  const expandedArgs = (config.args ?? []).map((a) => expandEnvPlaceholders(a, env))
+  const acpIdx = expandedArgs.findIndex((a) => a === 'acp' || a === '--acp')
+  let prefixArgs: string[]
+  if (acpIdx >= 0) {
+    prefixArgs = expandedArgs.slice(0, acpIdx)
+  } else {
+    const base = path.basename(cmd).replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase()
+    prefixArgs = base === 'opencode' ? [] : expandedArgs
+  }
+  return {
+    command: cmd,
+    args: [...prefixArgs, 'auth', 'export', 'opencode-go'],
+  }
+}
+
+export interface OpenCodeGoCredential {
+  key: string
+  source: 'env' | 'opencode-go' | 'opencode'
+}
+
+function readSecretStringFromEntry(entry: unknown): string | null {
+  if (typeof entry === 'string') {
+    const t = entry.trim()
+    return t || null
+  }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
+  const rec = entry as Record<string, unknown>
+  for (const field of ['key', 'apiKey', 'token', 'access', 'secret']) {
+    const val = rec[field]
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  if (Array.isArray(rec.accounts)) {
+    for (const acc of rec.accounts) {
+      const k = readSecretStringFromEntry(acc)
+      if (k) return k
+    }
+  }
+  return null
+}
+
+function classifyOpenCodeProviderKey(name: string): 'opencode-go' | 'opencode' | null {
+  const clean = name.trim().toLowerCase().replace(/[\s_]+/g, '-')
+  if (clean === 'opencode-go') return 'opencode-go'
+  if (clean === 'opencode') return 'opencode'
+  return null
+}
+
+function extractOpenCodeGoKeyFromValue(value: unknown): OpenCodeGoCredential | null {
+  if (!value || typeof value !== 'object') return null
+  let fallback: OpenCodeGoCredential | null = null
+
+  const consider = (kind: 'opencode-go' | 'opencode', entry: unknown): OpenCodeGoCredential | null => {
+    const key = readSecretStringFromEntry(entry)
+    if (!key) return null
+    if (kind === 'opencode-go') return { key, source: 'opencode-go' }
+    if (!fallback) fallback = { key, source: 'opencode' }
+    return null
+  }
+
+  const visitContainer = (node: unknown): OpenCodeGoCredential | null => {
+    if (!node || typeof node !== 'object') return null
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+        const rec = item as Record<string, unknown>
+        for (const idField of ['id', 'provider', 'name']) {
+          const rawId = rec[idField]
+          if (typeof rawId !== 'string') continue
+          const kind = classifyOpenCodeProviderKey(rawId)
+          if (!kind) continue
+          const hit = consider(kind, rec)
+          if (hit) return hit
+          break
+        }
+      }
+      return null
+    }
+
+    const rec = node as Record<string, unknown>
+    for (const [k, v] of Object.entries(rec)) {
+      const kind = classifyOpenCodeProviderKey(k)
+      if (!kind) continue
+      const hit = consider(kind, v)
+      if (hit) return hit
+    }
+    for (const wrapperKey of ['integrations', 'providers', 'credentials']) {
+      const nested = rec[wrapperKey]
+      if (nested && typeof nested === 'object') {
+        const hit = visitContainer(nested)
+        if (hit) return hit
+      }
+    }
+    return null
+  }
+
+  return visitContainer(value) ?? fallback
+}
+
+/**
+ * 从 OpenCode `auth.json` 或 `opencode auth export` 输出中安全提取 OpenCode Go 凭据。
+ * 优先匹配 `opencode-go`（含 `OpenCode Go`），其次匹配 `opencode`；任何异常输入返回 `null`。
+ */
+export function extractOpenCodeGoApiKey(raw: unknown): OpenCodeGoCredential | null {
+  if (raw === null || raw === undefined) return null
+  let parsed: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      const objStart = trimmed.indexOf('{')
+      const objEnd = trimmed.lastIndexOf('}')
+      const arrStart = trimmed.indexOf('[')
+      const arrEnd = trimmed.lastIndexOf(']')
+      const useObj =
+        objStart >= 0 && objEnd > objStart && (arrStart < 0 || objStart < arrStart)
+      const slice = useObj
+        ? trimmed.slice(objStart, objEnd + 1)
+        : arrStart >= 0 && arrEnd > arrStart
+          ? trimmed.slice(arrStart, arrEnd + 1)
+          : ''
+      if (!slice) return null
+      try {
+        parsed = JSON.parse(slice)
+      } catch {
+        return null
+      }
+    }
+  }
+  return extractOpenCodeGoKeyFromValue(parsed)
+}
+
+function normalizeOpenCodeResetAt(rec: Record<string, unknown>, queriedAt: number): string | undefined {
+  for (const field of ['resetsAt', 'resetAt', 'reset_time']) {
+    const val = rec[field]
+    if (typeof val === 'string' && val.trim()) {
+      const trimmed = val.trim()
+      if (Number.isFinite(Date.parse(trimmed))) return trimmed
+    } else if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      const ms = val < 1e12 ? val * 1000 : val
+      return new Date(ms).toISOString()
+    }
+  }
+  for (const field of ['resetInSec', 'reset_in_sec', 'resetInSeconds']) {
+    const val = rec[field]
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      return new Date(queriedAt + val * 1000).toISOString()
+    }
+  }
+  return undefined
+}
+
+/**
+ * 解析 OpenCode Go `/zen/go/v1/usage`（或 `/inference/go/v1/usage`）响应。
+ */
+export function parseOpenCodeGoUsageQuota(
+  raw: unknown,
+  meta: { id: string; label: string; queriedAt?: number }
+): ProviderRemainingQuota {
+  const queriedAt = meta.queriedAt ?? Date.now()
+  const base = {
+    providerKey: `acp:${meta.id}`,
+    providerKind: 'acp' as const,
+    providerId: meta.id,
+    providerLabel: meta.label,
+    queriedAt,
+  }
+
+  let parsed: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) {
+      return {
+        ...base,
+        status: 'error',
+        buckets: [],
+        error: '无法解析 OpenCode Go 额度响应',
+      }
+    }
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      return {
+        ...base,
+        status: 'error',
+        buckets: [],
+        error: '无法解析 OpenCode Go 额度响应',
+      }
+    }
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ...base,
+      status: 'error',
+      buckets: [],
+      error: '无法解析 OpenCode Go 额度响应',
+    }
+  }
+
+  const root = parsed as Record<string, unknown>
+  const usageObj =
+    root.usage && typeof root.usage === 'object' && !Array.isArray(root.usage)
+      ? (root.usage as Record<string, unknown>)
+      : root
+
+  const windowSpecs: Array<{
+    keys: readonly string[]
+    id: string
+    window: '5h' | 'weekly' | 'monthly'
+    label: string
+  }> = [
+    {
+      keys: ['rolling', 'rollingUsage', 'fiveHour', 'five_hour', '5h'],
+      id: 'opencode-go-5h',
+      window: '5h',
+      label: 'Five Hour Limit Remaining',
+    },
+    {
+      keys: ['weekly', 'weeklyUsage'],
+      id: 'opencode-go-weekly',
+      window: 'weekly',
+      label: 'Weekly Limit Remaining',
+    },
+    {
+      keys: ['monthly', 'monthlyUsage'],
+      id: 'opencode-go-monthly',
+      window: 'monthly',
+      label: 'Monthly Limit Remaining',
+    },
+  ]
+
+  const buckets: QuotaBucketItem[] = []
+  const summaryParts: string[] = []
+  for (const spec of windowSpecs) {
+    let winEntry: Record<string, unknown> | null = null
+    for (const key of spec.keys) {
+      const candidate = usageObj[key]
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        winEntry = candidate as Record<string, unknown>
+        break
+      }
+    }
+    if (!winEntry) continue
+
+    let usedPct: number | undefined
+    for (const usedField of ['usedPercent', 'usagePercent', 'percent']) {
+      const val = winEntry[usedField]
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        usedPct = val
+        break
+      }
+    }
+
+    let remainingPercent: number | undefined
+    if (usedPct !== undefined) {
+      remainingPercent = Math.round(Math.max(0, Math.min(100, 100 - usedPct)) * 10) / 10
+    } else if (
+      typeof winEntry.remainingPercent === 'number' &&
+      Number.isFinite(winEntry.remainingPercent)
+    ) {
+      remainingPercent = Math.round(Math.max(0, Math.min(100, winEntry.remainingPercent)) * 10) / 10
+    } else if (
+      typeof winEntry.remaining_fraction === 'number' &&
+      Number.isFinite(winEntry.remaining_fraction)
+    ) {
+      remainingPercent =
+        Math.round(Math.max(0, Math.min(1, winEntry.remaining_fraction)) * 1000) / 10
+    } else if (winEntry.status === 'rate-limited') {
+      remainingPercent = 0
+    }
+
+    const resetAt = normalizeOpenCodeResetAt(winEntry, queriedAt)
+    if (remainingPercent === undefined && !resetAt) continue
+
+    buckets.push({
+      id: spec.id,
+      label: spec.label,
+      window: spec.window,
+      ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+      ...(resetAt ? { resetAt } : {}),
+    })
+    if (remainingPercent !== undefined) {
+      summaryParts.push(`${spec.window} ${Math.round(remainingPercent)}%`)
+    }
+  }
+
+  if (buckets.length === 0) {
+    return {
+      ...base,
+      status: 'error',
+      buckets: [],
+      error: '无法解析 OpenCode Go 额度响应',
+    }
+  }
+
+  const rawPlanType =
+    typeof root.planType === 'string' && root.planType.trim()
+      ? root.planType.trim()
+      : typeof root.plan === 'string' && root.plan.trim()
+        ? root.plan.trim()
+        : 'OpenCode Go'
+
+  return {
+    ...base,
+    status: 'ok',
+    planType: rawPlanType,
+    ...(summaryParts.length > 0 ? { summary: summaryParts.join(' · ') } : {}),
+    buckets,
+  }
+}
+
 export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   readonly id: string
   readonly label: string
@@ -2089,6 +2415,157 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
       if (base === 'agy') return true
     }
     return (initInfo ?? this.initInfo)?.agentInfo?.name === 'Antigravity ACP Server'
+  }
+
+  private isOpenCodeRuntime(initInfo?: InitializeResponse | null): boolean {
+    const idLower = this.id.toLowerCase()
+    if (idLower === 'opencode' || idLower === 'opencode-acp' || idLower.startsWith('opencode-')) {
+      return true
+    }
+    const cmdRaw = this.config.command?.trim() ?? ''
+    if (cmdRaw) {
+      const expanded = stripOuterQuotes(expandEnvPlaceholders(cmdRaw, process.env).trim())
+      const base = path.basename(expanded).replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase()
+      if (base === 'opencode') return true
+    }
+    return Boolean((initInfo ?? this.initInfo)?.agentInfo?.name?.toLowerCase().includes('opencode'))
+  }
+
+  private async resolveOpenCodeGoCredential(
+    env: NodeJS.ProcessEnv
+  ): Promise<OpenCodeGoCredential | null> {
+    const envGoKey = env.OPENCODE_GO_API_KEY?.trim()
+    if (envGoKey) return { key: envGoKey, source: 'env' }
+    const envGenericKey = env.OPENCODE_API_KEY?.trim()
+    if (envGenericKey) return { key: envGenericKey, source: 'opencode' }
+
+    const explicitAuthFile = env.OPENCODE_AUTH_FILE?.trim()
+    const candidateFiles: string[] = []
+    if (explicitAuthFile) {
+      candidateFiles.push(explicitAuthFile)
+    } else {
+      if (env.XDG_DATA_HOME?.trim()) {
+        candidateFiles.push(path.join(env.XDG_DATA_HOME.trim(), 'opencode', 'auth.json'))
+      }
+      candidateFiles.push(path.join(os.homedir(), '.local', 'share', 'opencode', 'auth.json'))
+      if (env.LOCALAPPDATA?.trim()) {
+        candidateFiles.push(path.join(env.LOCALAPPDATA.trim(), 'opencode', 'auth.json'))
+      }
+      if (env.APPDATA?.trim()) {
+        candidateFiles.push(path.join(env.APPDATA.trim(), 'opencode', 'auth.json'))
+      }
+    }
+
+    const seenFiles = new Set<string>()
+    for (const filePath of candidateFiles) {
+      if (!filePath || seenFiles.has(filePath)) continue
+      seenFiles.add(filePath)
+      try {
+        const text = await fsp.readFile(filePath, 'utf8')
+        const cred = extractOpenCodeGoApiKey(text)
+        if (cred) return cred
+      } catch {
+        // 文件不存在或不可读时继续尝试下一候选路径
+      }
+    }
+
+    const invocation = resolveOpenCodeAuthExportInvocation(this.config, env)
+    if (!invocation) return null
+    const cwd = resolveAbsoluteCwd(this.config.cwd, env)
+    try {
+      const out = await this.quotaRunner(invocation.command, invocation.args, {
+        cwd,
+        env,
+        timeoutMs: OPENCODE_QUOTA_TIMEOUT_MS,
+      })
+      const cred = extractOpenCodeGoApiKey(out)
+      if (cred) return cred
+    } catch {
+      // 回退到不带参数的 `auth export`
+    }
+    try {
+      const fallbackArgs = invocation.args.slice(0, -1)
+      const out = await this.quotaRunner(invocation.command, fallbackArgs, {
+        cwd,
+        env,
+        timeoutMs: OPENCODE_QUOTA_TIMEOUT_MS,
+      })
+      return extractOpenCodeGoApiKey(out)
+    } catch {
+      return null
+    }
+  }
+
+  private async queryOpenCodeGoQuota(): Promise<ProviderRemainingQuota | null> {
+    const queriedAt = Date.now()
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    for (const [k, v] of Object.entries(this.config.env ?? {})) {
+      env[k] = expandEnvPlaceholders(v, env)
+    }
+    const cred = await this.resolveOpenCodeGoCredential(env)
+    if (!cred) return null
+
+    const customUrl = env.OPENCODE_GO_USAGE_URL?.trim()
+    const primaryUrl = customUrl || OPENCODE_GO_USAGE_DEFAULT_URL
+    const urls = customUrl ? [primaryUrl] : [primaryUrl, OPENCODE_GO_USAGE_FALLBACK_URL]
+
+    const fetchWithTimeout = async (url: string): Promise<Response> => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), OPENCODE_QUOTA_TIMEOUT_MS)
+      try {
+        return await fetch(url, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${cred.key}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        })
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    try {
+      let resp = await fetchWithTimeout(urls[0])
+      if (resp.status === 404 && urls.length > 1) {
+        resp = await fetchWithTimeout(urls[1])
+      }
+      if (resp.status === 403 && cred.source === 'opencode') {
+        return null
+      }
+      if (!resp.ok) {
+        return {
+          providerKey: `acp:${this.id}`,
+          providerKind: 'acp',
+          providerId: this.id,
+          providerLabel: this.label,
+          status: 'error',
+          buckets: [],
+          error: `查询 OpenCode Go 额度失败 (HTTP ${resp.status})`,
+          queriedAt: Date.now(),
+        }
+      }
+      const text = await resp.text()
+      return parseOpenCodeGoUsageQuota(text, {
+        id: this.id,
+        label: this.label,
+        queriedAt,
+      })
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err)
+      const safeMsg = cred.key ? rawMsg.split(cred.key).join('[REDACTED]') : rawMsg
+      return {
+        providerKey: `acp:${this.id}`,
+        providerKind: 'acp',
+        providerId: this.id,
+        providerLabel: this.label,
+        status: 'error',
+        buckets: [],
+        error: safeMsg || '查询 OpenCode Go 额度失败',
+        queriedAt: Date.now(),
+      }
+    }
   }
 
   private getAutoAcceptConfig(
@@ -4801,7 +5278,13 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
   }
 
   async queryQuota(): Promise<ProviderRemainingQuota | null> {
-    if (!this.isAntigravityRuntime() || !this.config.enabled || !this.config.command?.trim()) {
+    if (!this.config.enabled || !this.config.command?.trim()) {
+      return null
+    }
+    if (this.isOpenCodeRuntime()) {
+      return this.queryOpenCodeGoQuota()
+    }
+    if (!this.isAntigravityRuntime()) {
       return null
     }
     const queriedAt = Date.now()

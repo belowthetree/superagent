@@ -423,7 +423,7 @@ export const SessionAgentTabBar: React.FC<SessionAgentTabBarProps> = ({
               ? l('活跃页签已达上限 ({max})', 'Active tab limit reached ({max})', {
                   max: MAX_ACTIVE_AGENTS_PER_SESSION,
                 })
-              : l('添加 Agent 页签', 'Add Agent Tab')
+              : l('添加 Agent 页签 (Ctrl+Shift+A)', 'Add Agent Tab (Ctrl+Shift+A)')
           }
           aria-label={l('添加 Agent', 'Add Agent')}
           className="desk-btn desk-btn-sm desk-btn-icon desk-btn-ghost desk-pressable"

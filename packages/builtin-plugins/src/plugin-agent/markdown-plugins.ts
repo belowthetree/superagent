@@ -1289,3 +1289,67 @@ export function createHastCachePlugins(modeKey: string): {
     rehypeCacheStore,
   }
 }
+
+export function isMermaidCodeLanguage(lang: string | undefined): boolean {
+  const clean = (lang ?? '').trim().toLowerCase()
+  return clean === 'mermaid' || clean === 'mmd'
+}
+
+/**
+ * 判断指定代码块是否对应 Markdown 末尾尚未闭合的 Mermaid / mmd 代码围栏。
+ * 复用 `matchFenceOpenLine` 与 `isFenceCloseLine` 跟踪任意活跃围栏（含嵌套围栏）。
+ */
+export function isTrailingMermaidFenceUnclosed(markdown: string, blockCode: string): boolean {
+  if (!markdown) return false
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
+  let activeFence: { char: '`' | '~'; count: number; isMermaid: boolean; prefixLen: number } | null =
+    null
+  let buf: string[] = []
+
+  for (const line of lines) {
+    if (activeFence !== null) {
+      if (isFenceCloseLine(line, activeFence.char, activeFence.count)) {
+        activeFence = null
+        buf = []
+      } else if (activeFence.isMermaid) {
+        buf.push(activeFence.prefixLen > 0 ? line.slice(activeFence.prefixLen) : line)
+      }
+      continue
+    }
+    const open = matchFenceOpenLine(line)
+    if (open) {
+      const afterFence = line.slice(open.prefix.length + open.count).trim()
+      const langToken = /^[^\s`~]+/.exec(afterFence)?.[0] ?? ''
+      activeFence = {
+        char: open.char,
+        count: open.count,
+        isMermaid: isMermaidCodeLanguage(langToken),
+        prefixLen: open.prefix.includes('>') ? open.prefix.length : 0,
+      }
+      buf = []
+    }
+  }
+
+  if (!activeFence || !activeFence.isMermaid) return false
+  const lastUnclosedBody = buf.join('\n').replace(/\n$/, '')
+  return lastUnclosedBody === blockCode.replace(/\n$/, '')
+}
+
+/**
+ * 使用大于正文最长连续反引号长度（且至少 3 个）的反引号围栏安全包裹代码块。
+ */
+export function wrapCodeInMarkdownFence(lang: string, code: string): string {
+  let maxTicks = 0
+  let run = 0
+  for (let i = 0; i < code.length; i += 1) {
+    if (code[i] === '`') {
+      run += 1
+      if (run > maxTicks) maxTicks = run
+    } else {
+      run = 0
+    }
+  }
+  const fence = '`'.repeat(Math.max(3, maxTicks + 1))
+  const trimmedCode = code.endsWith('\n') ? code.slice(0, -1) : code
+  return `${fence}${lang.trim()}\n${trimmedCode}\n${fence}`
+}

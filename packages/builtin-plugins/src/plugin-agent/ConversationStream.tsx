@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -62,8 +62,39 @@ import {
   type TimelineRenderItem,
   type WorkBlock,
 } from './conversation-folding'
-import { MarkdownMessage } from './MarkdownMessage'
+import { MarkdownMessage, type MarkdownCodeBlockRenderContext } from './MarkdownMessage'
+import { isMermaidCodeLanguage } from './markdown-plugins'
 import { ToolCallDetailsView } from './ToolCallDetailsView'
+
+const LazyMermaidBlockView = React.lazy(() => import('./panes/MermaidBlockView'))
+
+function useChatMermaidCodeBlockRenderer(
+  onCopyText?: (text: string) => Promise<void> | void,
+  onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+) {
+  return useCallback(
+    (ctx: MarkdownCodeBlockRenderContext) => {
+      if (!isMermaidCodeLanguage(ctx.lang)) {
+        return ctx.defaultRender()
+      }
+      return (
+        <Suspense fallback={ctx.defaultRender()}>
+          <LazyMermaidBlockView
+            code={ctx.rawCode}
+            unclosed={ctx.unclosed}
+            onCopyText={onCopyText}
+            onOpenInPane={
+              onOpenCodeInPane
+                ? () => onOpenCodeInPane({ lang: 'mermaid', code: ctx.rawCode })
+                : undefined
+            }
+          />
+        </Suspense>
+      )
+    },
+    [onCopyText, onOpenCodeInPane]
+  )
+}
 import {
   INITIAL_VISIBLE_ENTRIES,
   MAX_SAVED_SESSION_SCROLL_STATES,
@@ -961,6 +992,7 @@ const renderTimelineBlock = (
     ) => Promise<AgentToolCallDetailPayload | null>
     onOpenFile?: (target: ChatFileLinkTarget) => void
     onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+    renderCodeBlock?: (ctx: MarkdownCodeBlockRenderContext) => React.ReactNode
     onOpenDiffInPane?: (info: {
       title: string
       filePath?: string
@@ -1017,6 +1049,7 @@ const renderTimelineBlock = (
         content={block.text}
         streaming={opts.streamingText}
         onCopyText={opts.onCopyText}
+        renderCodeBlock={opts.renderCodeBlock}
         onOpenFile={opts.onOpenFile}
         onOpenCodeInPane={opts.onOpenCodeInPane}
       />
@@ -1040,6 +1073,7 @@ const ToolCallRunRow: React.FC<{
   ) => Promise<AgentToolCallDetailPayload | null>
   onOpenFile?: (target: ChatFileLinkTarget) => void
   onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+  renderCodeBlock?: (ctx: MarkdownCodeBlockRenderContext) => React.ReactNode
   onOpenDiffInPane?: (info: {
     title: string
     filePath?: string
@@ -1060,6 +1094,7 @@ const ToolCallRunRow: React.FC<{
   loadToolCallDetail,
   onOpenFile,
   onOpenCodeInPane,
+  renderCodeBlock,
   onOpenDiffInPane,
 }) => {
   const { isZh } = useI18n()
@@ -1079,6 +1114,10 @@ const ToolCallRunRow: React.FC<{
       activeThought: isLive && blk.kind === 'thought' && idx === lastLiveBlockIndex,
       onCopyText,
       loadToolCallDetail,
+      onOpenFile,
+      onOpenCodeInPane,
+      renderCodeBlock,
+      onOpenDiffInPane,
     })
   }
 
@@ -1124,6 +1163,7 @@ const ToolCallRunRow: React.FC<{
             loadToolCallDetail,
             onOpenFile,
             onOpenCodeInPane,
+            renderCodeBlock,
             onOpenDiffInPane,
           })
         })}
@@ -1149,6 +1189,7 @@ const renderGroupedTimelineItems = (
     ) => Promise<AgentToolCallDetailPayload | null>
     onOpenFile?: (target: ChatFileLinkTarget) => void
     onOpenCodeInPane?: (info: { lang: string; code: string }) => void
+    renderCodeBlock?: (ctx: MarkdownCodeBlockRenderContext) => React.ReactNode
     onOpenDiffInPane?: (info: {
       title: string
       filePath?: string
@@ -1175,6 +1216,7 @@ const renderGroupedTimelineItems = (
           loadToolCallDetail={opts.loadToolCallDetail}
           onOpenFile={opts.onOpenFile}
           onOpenCodeInPane={opts.onOpenCodeInPane}
+          renderCodeBlock={opts.renderCodeBlock}
           onOpenDiffInPane={opts.onOpenDiffInPane}
         />
       )
@@ -1189,6 +1231,7 @@ const renderGroupedTimelineItems = (
       loadToolCallDetail: opts.loadToolCallDetail,
       onOpenFile: opts.onOpenFile,
       onOpenCodeInPane: opts.onOpenCodeInPane,
+      renderCodeBlock: opts.renderCodeBlock,
       onOpenDiffInPane: opts.onOpenDiffInPane,
     })
   })
@@ -1278,6 +1321,7 @@ const TurnViewInner: React.FC<TurnViewProps> = ({
   onOpenDiffInPane,
 }) => {
   const { l, t, isZh, formatTime } = useI18n()
+  const renderCodeBlock = useChatMermaidCodeBlockRenderer(onCopyText, onOpenCodeInPane)
   const formatShortTime = (ts: number) => {
     try {
       return formatTime(ts, { hour: '2-digit', minute: '2-digit', hour12: false })
@@ -1446,6 +1490,7 @@ const TurnViewInner: React.FC<TurnViewProps> = ({
               loadToolCallDetail,
               onOpenFile,
               onOpenCodeInPane,
+              renderCodeBlock,
               onOpenDiffInPane,
             })}
 
@@ -1472,6 +1517,7 @@ const TurnViewInner: React.FC<TurnViewProps> = ({
                     loadToolCallDetail,
                     onOpenFile,
                     onOpenCodeInPane,
+                    renderCodeBlock,
                     onOpenDiffInPane,
                   })
                 )}
@@ -1492,6 +1538,7 @@ const TurnViewInner: React.FC<TurnViewProps> = ({
                 loadToolCallDetail,
                 onOpenFile,
                 onOpenCodeInPane,
+                renderCodeBlock,
                 onOpenDiffInPane,
               })}
             </div>
@@ -1511,6 +1558,7 @@ const TurnViewInner: React.FC<TurnViewProps> = ({
                     key={b.id}
                     content={b.text}
                     onCopyText={onCopyText}
+                    renderCodeBlock={renderCodeBlock}
                     onOpenFile={onOpenFile}
                     onOpenCodeInPane={onOpenCodeInPane}
                   />
@@ -1562,6 +1610,7 @@ const TurnViewInner: React.FC<TurnViewProps> = ({
                 loadToolCallDetail,
                 onOpenFile,
                 onOpenCodeInPane,
+                renderCodeBlock,
                 onOpenDiffInPane,
               })}
             </div>
@@ -1638,6 +1687,7 @@ const LiveDraftView: React.FC<{
   }) => void
 }> = ({ draft, cwd, expansion, onToggleItem, onToggleGroup, onCopyText, onOpenFile, onOpenCodeInPane, onOpenDiffInPane }) => {
   const { l } = useI18n()
+  const renderCodeBlock = useChatMermaidCodeBlockRenderer(onCopyText, onOpenCodeInPane)
   const lastIdx = draft.blocks.length - 1
   const items = useMemo(
     () => groupWorkBlockRuns(draft.blocks, { isLive: true }),
@@ -1655,6 +1705,7 @@ const LiveDraftView: React.FC<{
         onCopyText,
         onOpenFile,
         onOpenCodeInPane,
+        renderCodeBlock,
         onOpenDiffInPane,
       })}
       <div

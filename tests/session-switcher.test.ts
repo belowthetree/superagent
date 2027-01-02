@@ -8,7 +8,9 @@ import {
   CLOSED_SESSION_SWITCHER,
   buildRecentSwitchableSessions,
   getSelectedSwitcherSessionId,
+  isAddAgentTabShortcutEvent,
   isCtrlTabEvent,
+  isNewSessionShortcutEvent,
   moveSessionSwitcherIndex,
   openOrStepSessionSwitcher,
 } from '../packages/builtin-plugins/src/plugin-agent/session-switcher'
@@ -256,5 +258,44 @@ describe('Ctrl+Tab recent session switcher', () => {
       'utf8'
     )
     expect(src).toContain('active={!isPeek && !isRouterViewer}')
+  })
+
+  it('matches Ctrl+N and Ctrl+Shift+A shortcut guards and wires them in AgentPanel and SessionAgentTabBar', async () => {
+    // Ctrl+N
+    expect(isNewSessionShortcutEvent({ key: 'n', ctrlKey: true, altKey: false, metaKey: false })).toBe(true)
+    expect(isNewSessionShortcutEvent({ key: 'N', ctrlKey: true, altKey: false, metaKey: false, shiftKey: false })).toBe(true)
+    expect(isNewSessionShortcutEvent({ key: 'Process', code: 'KeyN', ctrlKey: true, altKey: false, metaKey: false })).toBe(true)
+    expect(isNewSessionShortcutEvent({ key: 'n', ctrlKey: true, altKey: false, metaKey: false, shiftKey: true })).toBe(false)
+    expect(isNewSessionShortcutEvent({ key: 'n', ctrlKey: true, altKey: true, metaKey: false })).toBe(false)
+    expect(isNewSessionShortcutEvent({ key: 'n', ctrlKey: true, altKey: false, metaKey: true })).toBe(false)
+    expect(isNewSessionShortcutEvent({ key: 'n', ctrlKey: false, altKey: false, metaKey: false })).toBe(false)
+    expect(isNewSessionShortcutEvent({ key: 'n', ctrlKey: true, altKey: false, metaKey: false, isComposing: true })).toBe(false)
+
+    // Ctrl+Shift+A
+    expect(isAddAgentTabShortcutEvent({ key: 'a', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false })).toBe(true)
+    expect(isAddAgentTabShortcutEvent({ key: 'A', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false })).toBe(true)
+    expect(isAddAgentTabShortcutEvent({ key: 'Process', code: 'KeyA', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false })).toBe(true)
+    expect(isAddAgentTabShortcutEvent({ key: 'a', ctrlKey: true, shiftKey: false, altKey: false, metaKey: false })).toBe(false)
+    expect(isAddAgentTabShortcutEvent({ key: 'a', ctrlKey: true, shiftKey: true, altKey: true, metaKey: false })).toBe(false)
+    expect(isAddAgentTabShortcutEvent({ key: 'a', ctrlKey: true, shiftKey: true, altKey: false, metaKey: true })).toBe(false)
+    expect(isAddAgentTabShortcutEvent({ key: 'a', ctrlKey: false, shiftKey: true, altKey: false, metaKey: false })).toBe(false)
+    expect(isAddAgentTabShortcutEvent({ key: 'a', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, isComposing: true })).toBe(false)
+
+    const panelSrc = await fsp.readFile(
+      path.join(process.cwd(), 'packages/builtin-plugins/src/plugin-agent/AgentPanel.tsx'),
+      'utf8'
+    )
+    expect(panelSrc).toContain('isAddAgentTabShortcutEvent(e)')
+    expect(panelSrc).toContain('isNewSessionShortcutEvent(e)')
+    expect(panelSrc).toContain('resolveDefaultNewSessionWorkspaceId(')
+    expect(panelSrc).toContain('Ctrl+N 新建会话')
+    expect(panelSrc).toContain('Ctrl+Shift+A 新建页签')
+
+    const tabBarSrc = await fsp.readFile(
+      path.join(process.cwd(), 'packages/builtin-plugins/src/plugin-agent/SessionAgentTabBar.tsx'),
+      'utf8'
+    )
+    expect(tabBarSrc).toContain('添加 Agent 页签 (Ctrl+Shift+A)')
+    expect(tabBarSrc).toContain('Add Agent Tab (Ctrl+Shift+A)')
   })
 })

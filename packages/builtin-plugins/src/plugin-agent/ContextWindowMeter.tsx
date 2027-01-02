@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { BarChart3, Loader2, RefreshCw } from 'lucide-react'
-import type {
-  ProviderRemainingQuota,
-  QuotaBucketItem,
-  SessionUsageSummary,
+import {
+  computeQuotaResetCountdown,
+  getQuotaCountdownTickMs,
+  type ProviderRemainingQuota,
+  type QuotaBucketItem,
+  type SessionUsageSummary,
 } from '@superagent/shared'
 import { useI18n } from '../i18n'
 
@@ -47,6 +49,7 @@ function formatBucketLabel(
 ): string {
   if (bucket.window === '5h') return l('5 小时剩余', '5h left')
   if (bucket.window === 'weekly') return l('周剩余', 'Weekly left')
+  if (bucket.window === 'monthly') return l('月剩余', 'Monthly left')
   return bucket.label
 }
 
@@ -58,8 +61,9 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
   onOpenUsageSettings,
   defaultOpen = false,
 }) => {
-  const { l } = useI18n()
+  const { l, isZh, formatDateTime } = useI18n()
   const [open, setOpen] = useState(defaultOpen)
+  const [nowMs, setNowMs] = useState<number>(() => Date.now())
   const containerRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -72,6 +76,19 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
     document.addEventListener('mousedown', onMouseDown)
     return () => document.removeEventListener('mousedown', onMouseDown)
   }, [open])
+
+  useEffect(() => {
+    if (!open || !remainingQuota?.buckets.length) return
+    setNowMs(Date.now())
+  }, [open, remainingQuota])
+
+  useEffect(() => {
+    if (!open || !remainingQuota?.buckets.length) return
+    const tickMs = getQuotaCountdownTickMs(remainingQuota.buckets, nowMs)
+    if (tickMs === null) return
+    const timer = window.setTimeout(() => setNowMs(Date.now()), tickMs)
+    return () => window.clearTimeout(timer)
+  }, [open, remainingQuota, nowMs])
 
   const used = usage?.contextUsedTokens ?? 0
   const max = usage?.contextMaxTokens ?? 0
@@ -285,6 +302,20 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
                             : pctVal <= 30
                               ? 'var(--desk-warning)'
                               : 'var(--desk-accent)'
+                      const countdown = computeQuotaResetCountdown(
+                        b.resetAt,
+                        nowMs,
+                        isZh ? 'zh' : 'en'
+                      )
+                      const exactResetTime = countdown
+                        ? formatDateTime(new Date(countdown.resetAtMs), {
+                            month: '2-digit',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hour12: false,
+                          })
+                        : ''
                       return (
                         <div key={b.id} className="flex flex-col gap-0.5">
                           <div className="flex items-center justify-between gap-2 text-[10.5px]">
@@ -315,6 +346,26 @@ export const ContextWindowMeter: React.FC<ContextWindowMeterProps> = ({
                                   background: barColor,
                                 }}
                               />
+                            </div>
+                          )}
+                          {countdown && (
+                            <div
+                              data-quota-reset-countdown={b.id}
+                              className="text-[length:var(--desk-fs-xs)] tabular-nums"
+                              style={{ color: 'var(--desk-text-secondary)' }}
+                              title={
+                                exactResetTime
+                                  ? l('重置时间：{time}', 'Resets at: {time}', {
+                                      time: exactResetTime,
+                                    })
+                                  : undefined
+                              }
+                            >
+                              {countdown.expired
+                                ? l('已到刷新时间', 'Reset due')
+                                : l('{countdown}后刷新', 'Refreshes in {countdown}', {
+                                    countdown: countdown.durationText,
+                                  })}
                             </div>
                           )}
                         </div>

@@ -33,6 +33,7 @@ import {
 import {
   BUILTIN_ACP_AGENT_IDS,
   DEFAULT_SEARCH_ROUTER_ID,
+  MAX_ACTIVE_AGENTS_PER_SESSION,
   MAX_MEMORY_LINES,
   REASONING_EFFORT_OPTIONS,
   enrichProviderModeOption,
@@ -112,7 +113,7 @@ import {
 } from '../plugin-voice/useVoiceCapture'
 import { VoiceWaveButton } from '../plugin-voice/VoiceWaveButton'
 import { ComposerModelPicker, type ComposerTarget } from './ComposerModelPicker'
-import { WorkspaceSidebar } from './WorkspaceSidebar'
+import { WorkspaceSidebar, resolveDefaultNewSessionWorkspaceId } from './WorkspaceSidebar'
 import { SessionAgentTabBar } from './SessionAgentTabBar'
 import { AgentQuestionPanel, buildDefaultQuestionValues } from './AgentQuestionPanel'
 import {
@@ -154,12 +155,15 @@ import {
   getSelectedSwitcherSessionId,
   isCtrlTabEvent,
   isFocusComposerShortcutEvent,
+  isAddAgentTabShortcutEvent,
+  isNewSessionShortcutEvent,
   moveSessionSwitcherIndex,
   openOrStepSessionSwitcher,
   type SessionSwitcherState,
 } from './session-switcher'
 import { applyAgentEventToBlocks } from './conversation-model'
 import { buildToolCallDetail } from './tool-detail-parser'
+import { isMermaidCodeLanguage, wrapCodeInMarkdownFence } from './markdown-plugins'
 import {
   CLIENT_SLASH_COMMANDS,
   applySlashCommandSelection,
@@ -858,6 +862,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const [memoryModalOpen, setMemoryModalOpen] = useState<boolean>(
     initialContext?.initialTab === 'memory'
   )
+  const memoryModalOpenRef = useRef(memoryModalOpen)
+  memoryModalOpenRef.current = memoryModalOpen
+  const creatingSessionRef = useRef(false)
+  const addingAgentTabRef = useRef(false)
+  const handleCreateSessionRef = useRef<((workspaceId?: string) => Promise<void>) | null>(null)
+  const handleQuickAddAgentTabRef = useRef<(() => Promise<void>) | null>(null)
   const [memoryModalSaving, setMemoryModalSaving] = useState(false)
   const [memoryModalError, setMemoryModalError] = useState<string | null>(null)
   const [deckConfig, setDeckConfig] = useState<DeckConfig | null>(null)
@@ -1126,6 +1136,31 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   const handleChatOpenCodeInPane = useCallback((info: { lang: string; code: string }) => {
     setPaneLauncherOpen(false)
+    if (isMermaidCodeLanguage(info.lang)) {
+      let hash = 0x811c9dc5
+      for (let i = 0; i < info.code.length; i += 1) {
+        hash ^= info.code.charCodeAt(i)
+        hash = Math.imul(hash, 0x01000193)
+      }
+      const idHash = (hash >>> 0).toString(16).padStart(8, '0')
+      const lines = info.code.replace(/\r\n?/g, '\n').split('\n')
+      let diagramType = ''
+      for (const rawLine of lines) {
+        const line = rawLine.trim()
+        if (!line || line.startsWith('%%')) continue
+        const m = /^([a-zA-Z][a-zA-Z0-9_-]*)/.exec(line)
+        if (m) diagramType = m[1]
+        break
+      }
+      void paneStateRef.current.openPane({
+        paneId: `mermaid-${idHash}`,
+        title: (diagramType ? `Mermaid 图表 · ${diagramType}` : 'Mermaid 图表').slice(0, 64),
+        kind: 'markdown',
+        content: wrapCodeInMarkdownFence('mermaid', info.code),
+        focus: true,
+      })
+      return
+    }
     const snippetId = `code-${info.lang ? info.lang.replace(/[^a-zA-Z0-9_-]/g, '') : 'snippet'}`
     void paneStateRef.current.openPane({
       paneId: snippetId.slice(0, 64),
@@ -4460,6 +4495,43 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         focusComposerInput()
         return
       }
+      if (!switcherStateRef.current.open && !memoryModalOpenRef.current && !e.repeat) {
+        const targetEl = e.target as HTMLElement | null
+        const isOtherEditableTarget =
+          Boolean(targetEl && targetEl !== textareaRef.current) &&
+          (targetEl!.tagName === 'INPUT' ||
+            targetEl!.tagName === 'TEXTAREA' ||
+            targetEl!.tagName === 'SELECT' ||
+            targetEl!.isContentEditable)
+        if (!isOtherEditableTarget && isAddAgentTabShortcutEvent(e)) {
+          e.preventDefault()
+          e.stopPropagation()
+          setModelPickerOpen(false)
+          setReasoningPopoverOpen(false)
+          setPolicyPopoverOpen(false)
+          setSlashDismissed(true)
+          setFileMentionDismissed(true)
+          void handleQuickAddAgentTabRef.current?.()
+          return
+        }
+        if (!isOtherEditableTarget && isNewSessionShortcutEvent(e)) {
+          e.preventDefault()
+          e.stopPropagation()
+          setModelPickerOpen(false)
+          setReasoningPopoverOpen(false)
+          setPolicyPopoverOpen(false)
+          setSlashDismissed(true)
+          setFileMentionDismissed(true)
+          const wsId = resolveDefaultNewSessionWorkspaceId(
+            sessionsRef.current,
+            workspacesRef.current,
+            activeSessionIdRef.current
+          )
+          userOverrodeSearchRoleRef.current = true
+          void handleCreateSessionRef.current?.(wsId)
+          return
+        }
+      }
       if (
         !switcherStateRef.current.open &&
         !e.isComposing &&
@@ -4622,62 +4694,71 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   }, [])
 
   const handleCreateSession = async (workspaceId?: string) => {
-    const targetWs = workspaceId ? workspaces.find((w) => w.id === workspaceId) : undefined
-    const wsDefaultRuntime = targetWs?.defaultRuntimeId?.trim()
-    const wsRuntimeUsable =
-      wsDefaultRuntime === 'builtin' ||
-      Boolean(wsDefaultRuntime && agentConfig?.externalRuntimes?.[wsDefaultRuntime]?.enabled)
-    const useWsRuntime = Boolean(wsRuntimeUsable && wsDefaultRuntime)
-    const runtimeId = useWsRuntime
-      ? wsDefaultRuntime!
-      : composerTarget.providerKind === 'acp'
-        ? composerTarget.providerId
-        : 'builtin'
-    const matchComposer =
-      !useWsRuntime ||
-      (runtimeId === 'builtin'
-        ? composerTarget.providerKind === 'llm'
-        : composerTarget.providerKind === 'acp' && composerTarget.providerId === runtimeId)
-    const createModeId =
-      runtimeId !== 'builtin' && matchComposer
-        ? (acpModeIdRef.current ||
-          agentConfigRef.current?.defaultModeByRuntime?.[runtimeId] ||
-          undefined)
+    if (creatingSessionRef.current) return
+    creatingSessionRef.current = true
+    try {
+      const targetWs = workspaceId
+        ? workspacesRef.current.find((w) => w.id === workspaceId)
         : undefined
-    const createEffort =
-      matchComposer && reasoningEffortRef.current && reasoningEffortRef.current !== 'default'
-        ? reasoningEffortRef.current
-        : undefined
-    const created = await rpc
-      .invoke<AgentSessionDetail>('agent.createSession', {
-        runtimeId,
-        providerKind: runtimeId === 'builtin' ? 'llm' : 'acp',
-        ...(runtimeId === 'builtin'
-          ? matchComposer && composerTarget.providerId
-            ? { providerId: composerTarget.providerId }
-            : {}
-          : { providerId: runtimeId }),
-        ...(matchComposer && composerTarget.modelId ? { modelId: composerTarget.modelId } : {}),
-        ...(createEffort ? { reasoningEffort: createEffort } : {}),
-        ...(createModeId ? { modeId: createModeId } : {}),
-        ...(workspaceId ? { workspaceId } : {}),
-      })
-      .catch(() => null)
-    if (created) {
-      userChangedTargetForSessionRef.current = false
-      switchDraftForSession(created.id)
-      flushDraftImmediate(null)
-      setPendingUserMessage(null)
-      setQueuedMessages([])
-      setErrorBanner(null)
-      activeSessionIdRef.current = created.id
-      activeSessionRef.current = created
-      setActiveSessionId(created.id)
-      setActiveSession(created)
-      await refreshSessions()
-      requestAnimationFrame(() => textareaRef.current?.focus())
+      const cfg = agentConfigRef.current
+      const target = composerTargetRef.current
+      const wsDefaultRuntime = targetWs?.defaultRuntimeId?.trim()
+      const wsRuntimeUsable =
+        wsDefaultRuntime === 'builtin' ||
+        Boolean(wsDefaultRuntime && cfg?.externalRuntimes?.[wsDefaultRuntime]?.enabled)
+      const useWsRuntime = Boolean(wsRuntimeUsable && wsDefaultRuntime)
+      const runtimeId = useWsRuntime
+        ? wsDefaultRuntime!
+        : target.providerKind === 'acp'
+          ? target.providerId
+          : 'builtin'
+      const matchComposer =
+        !useWsRuntime ||
+        (runtimeId === 'builtin'
+          ? target.providerKind === 'llm'
+          : target.providerKind === 'acp' && target.providerId === runtimeId)
+      const createModeId =
+        runtimeId !== 'builtin' && matchComposer
+          ? (acpModeIdRef.current || cfg?.defaultModeByRuntime?.[runtimeId] || undefined)
+          : undefined
+      const createEffort =
+        matchComposer && reasoningEffortRef.current && reasoningEffortRef.current !== 'default'
+          ? reasoningEffortRef.current
+          : undefined
+      const created = await rpc
+        .invoke<AgentSessionDetail>('agent.createSession', {
+          runtimeId,
+          providerKind: runtimeId === 'builtin' ? 'llm' : 'acp',
+          ...(runtimeId === 'builtin'
+            ? matchComposer && target.providerId
+              ? { providerId: target.providerId }
+              : {}
+            : { providerId: runtimeId }),
+          ...(matchComposer && target.modelId ? { modelId: target.modelId } : {}),
+          ...(createEffort ? { reasoningEffort: createEffort } : {}),
+          ...(createModeId ? { modeId: createModeId } : {}),
+          ...(workspaceId ? { workspaceId } : {}),
+        })
+        .catch(() => null)
+      if (created) {
+        userChangedTargetForSessionRef.current = false
+        switchDraftForSession(created.id)
+        flushDraftImmediate(null)
+        setPendingUserMessage(null)
+        setQueuedMessages([])
+        setErrorBanner(null)
+        activeSessionIdRef.current = created.id
+        activeSessionRef.current = created
+        setActiveSessionId(created.id)
+        setActiveSession(created)
+        await refreshSessions()
+        requestAnimationFrame(() => textareaRef.current?.focus())
+      }
+    } finally {
+      creatingSessionRef.current = false
     }
   }
+  handleCreateSessionRef.current = handleCreateSession
 
   const handleArchiveSession = useCallback(
     async (sessionId: string) => {
@@ -4751,6 +4832,61 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     },
     [rpc, refreshSessions, loadSession, showNotice, l]
   )
+
+  const handleQuickAddAgentTab = useCallback(async () => {
+    if (addingAgentTabRef.current) return
+    const cur = activeSessionRef.current
+    if (!cur) return
+    if (cur.sessionKind === 'router') {
+      showNotice(
+        l(
+          '路由会话不支持添加多 Agent 页签',
+          'Router sessions do not support multiple Agent tabs'
+        )
+      )
+      return
+    }
+    if (cur.archived) {
+      showNotice(
+        l('已归档会话无法添加 Agent 页签', 'Cannot add Agent tab to an archived session')
+      )
+      return
+    }
+    if (activeGroupTabsRef.current.length >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+      showNotice(
+        l('活跃页签已达上限 ({max})', 'Active tab limit reached ({max})', {
+          max: MAX_ACTIVE_AGENTS_PER_SESSION,
+        })
+      )
+      return
+    }
+    const target = composerTargetRef.current
+    const runtimeId = target.providerKind === 'acp' ? target.providerId : 'builtin'
+    const reasoningEffort =
+      reasoningEffortRef.current && reasoningEffortRef.current !== 'default'
+        ? reasoningEffortRef.current
+        : undefined
+    const modeId =
+      target.providerKind === 'acp'
+        ? (acpModeIdRef.current ||
+          agentConfigRef.current?.defaultModeByRuntime?.[target.providerId] ||
+          undefined)
+        : undefined
+    addingAgentTabRef.current = true
+    try {
+      await handleAddAgentToTab({
+        runtimeId,
+        providerKind: target.providerKind,
+        ...(target.providerId ? { providerId: target.providerId } : {}),
+        ...(target.modelId ? { modelId: target.modelId } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(modeId ? { modeId } : {}),
+      })
+    } finally {
+      addingAgentTabRef.current = false
+    }
+  }, [handleAddAgentToTab, showNotice, l])
+  handleQuickAddAgentTabRef.current = handleQuickAddAgentTab
 
   const handleForkTurn = useCallback(
     async (userMessageId: string) => {
@@ -6957,15 +7093,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       e.preventDefault()
                       void handlePickImages()
                     }}
-                    className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--desk-bg-hover)]"
-                    style={{
-                      color:
-                        pendingImages.length > 0
-                          ? 'var(--desk-accent)'
-                          : 'var(--desk-text-secondary)',
-                      background:
-                        pendingImages.length > 0 ? 'var(--desk-accent-soft)' : 'transparent',
-                    }}
+                    className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                      pendingImages.length > 0
+                        ? 'bg-[var(--desk-accent-soft)] text-[var(--desk-accent)] enabled:hover:bg-[var(--desk-bg-active)]'
+                        : 'bg-transparent text-[var(--desk-text-secondary)] enabled:hover:bg-[var(--desk-bg-hover)] enabled:hover:text-[var(--desk-text-primary)]'
+                    }`}
                     title={l('添加图片（粘贴 / 拖放 / 选择）', 'Attach images (paste / drop / pick)')}
                     aria-label={l('添加图片', 'Attach images')}
                   >
@@ -6979,13 +7111,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                       e.preventDefault()
                       handleTriggerAtButton()
                     }}
-                    className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[var(--desk-bg-hover)]"
-                    style={{
-                      color: fileMentionMenuOpen
-                        ? 'var(--desk-accent)'
-                        : 'var(--desk-text-secondary)',
-                      background: fileMentionMenuOpen ? 'var(--desk-accent-soft)' : 'transparent',
-                    }}
+                    className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                      fileMentionMenuOpen
+                        ? 'bg-[var(--desk-accent-soft)] text-[var(--desk-accent)] enabled:hover:bg-[var(--desk-bg-active)]'
+                        : 'bg-transparent text-[var(--desk-text-secondary)] enabled:hover:bg-[var(--desk-bg-hover)] enabled:hover:text-[var(--desk-text-primary)]'
+                    }`}
                     title={l('引用文件 (@)', 'Mention file (@)')}
                     aria-label={l('引用文件 (@)', 'Mention file (@)')}
                   >
@@ -6994,6 +7124,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                   {agentVoice.enabled && (
                     <VoiceWaveButton
                       variant="launcher"
+                      sizeDip={32}
                       phase={agentVoice.visualPhase}
                       levelRef={agentVoice.levelRef}
                       elapsedSeconds={agentVoice.elapsedSeconds}
@@ -7075,8 +7206,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             >
               <span>
                 {l(
-                  'Enter 发送 · Shift+Enter 换行 · Ctrl+Tab 切换会话 · Esc 收起（后台运行不中断）',
-                  'Enter Send · Shift+Enter Newline · Ctrl+Tab Switch Session · Esc Hide (runs continue)'
+                  'Enter 发送 · Shift+Enter 换行 · Ctrl+N 新建会话 · Ctrl+Shift+A 新建页签 · Ctrl+Tab 切换会话 · Esc 收起',
+                  'Enter Send · Shift+Enter Newline · Ctrl+N New Session · Ctrl+Shift+A New Tab · Ctrl+Tab Switch · Esc Hide'
                 )}
               </span>
               <span>

@@ -48,8 +48,10 @@ import {
   LOCALE_DISPLAY_NAMES,
   THIRD_PARTY_PROVIDER_PRESETS,
   classifyToolGroup,
+  computeQuotaResetCountdown,
   formatAcpModelDisplay,
   formatModelOptionLabel,
+  getQuotaCountdownTickMs,
   isLocalAgentRuntimeConfig,
   normalizeDeckHudSize,
   resolveEffectiveLocale,
@@ -1091,6 +1093,20 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
       void refreshRemainingQuotas({ refresh: false })
     }
   }, [settingsTab, refreshUsage, refreshRemainingQuotas])
+
+  const [quotaNowMs, setQuotaNowMs] = useState<number>(() => Date.now())
+  useEffect(() => {
+    if (settingsTab !== 'usage') return
+    setQuotaNowMs(Date.now())
+  }, [settingsTab, remainingQuotas])
+  useEffect(() => {
+    if (settingsTab !== 'usage' || !remainingQuotas?.items.length) return
+    const allBuckets = remainingQuotas.items.flatMap((it) => it.buckets)
+    const tickMs = getQuotaCountdownTickMs(allBuckets, quotaNowMs)
+    if (tickMs === null) return
+    const timer = window.setTimeout(() => setQuotaNowMs(Date.now()), tickMs)
+    return () => window.clearTimeout(timer)
+  }, [settingsTab, remainingQuotas, quotaNowMs])
 
   // 「审批与 MCP」进入时刷新：工具计数 / MCP 状态 / 令牌可能已在别处变化
   const prevTabRef = useRef(settingsTab)
@@ -7256,8 +7272,8 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                     style={{ color: 'var(--desk-text-secondary)' }}
                   >
                     {l(
-                      '当前已启用的提供商暂未返回实时余额或额度接口（支持 agy / Codex / DeepSeek / Moonshot / OpenRouter）；可在下方为各提供商配置日/月 Token 配额以计算本地剩余额度。',
-                      'No enabled provider returned live quota/balance data (supports agy / Codex / DeepSeek / Moonshot / OpenRouter). You can configure daily/monthly token limits below.'
+                      '当前已启用的提供商暂未返回实时余额或额度接口（支持 OpenCode / agy / Codex / DeepSeek / Moonshot / OpenRouter）；可在下方为各提供商配置日/月 Token 配额以计算本地剩余额度。',
+                      'No enabled provider returned live quota/balance data (supports OpenCode / agy / Codex / DeepSeek / Moonshot / OpenRouter). You can configure daily/monthly token limits below.'
                     )}
                   </div>
                 ) : (
@@ -7330,8 +7346,15 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                         ? l('5 小时剩余额度', '5-Hour Limit Remaining')
                                         : b.window === 'weekly'
                                           ? l('周剩余额度', 'Weekly Limit Remaining')
-                                          : b.label
+                                          : b.window === 'monthly'
+                                            ? l('月剩余额度', 'Monthly Limit Remaining')
+                                            : b.label
                                     const resetLabel = formatQuotaResetTime(b.resetAt, translator)
+                                    const countdown = computeQuotaResetCountdown(
+                                      b.resetAt,
+                                      quotaNowMs,
+                                      translator.isZh ? 'zh' : 'en'
+                                    )
                                     return (
                                       <div
                                         key={b.id}
@@ -7377,12 +7400,30 @@ export const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({
                                             />
                                           </div>
                                         )}
-                                        {resetLabel && (
+                                        {(countdown || resetLabel) && (
                                           <div
-                                            className="text-[9.5px] tabular-nums"
+                                            data-quota-reset-countdown={b.id}
+                                            className="text-[length:var(--desk-fs-xs)] tabular-nums"
                                             style={{ color: 'var(--desk-text-secondary)' }}
                                           >
-                                            {l('重置：{time}', 'Resets: {time}', { time: resetLabel })}
+                                            {countdown && !countdown.expired
+                                              ? l(
+                                                  '{countdown}后刷新（{time}）',
+                                                  'Refreshes in {countdown} ({time})',
+                                                  {
+                                                    countdown: countdown.durationText,
+                                                    time: resetLabel,
+                                                  }
+                                                )
+                                              : countdown && countdown.expired
+                                                ? l(
+                                                    '已到刷新时间（{time}）',
+                                                    'Reset due ({time})',
+                                                    { time: resetLabel }
+                                                  )
+                                                : l('重置：{time}', 'Resets: {time}', {
+                                                    time: resetLabel,
+                                                  })}
                                           </div>
                                         )}
                                       </div>

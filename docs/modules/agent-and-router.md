@@ -75,7 +75,7 @@ packages/builtin-plugins/src/
     ├── panes/
     │   ├── SessionPaneWorkspace.tsx  # 单槽/双槽/最大化/抽屉/分段降级工作区 + PaneLauncherMenu 快速打开启动器（复合键隔离与拖拽调宽）
     │   ├── MarkdownPaneView.tsx      # Markdown 分栏视图（TOC、filePath 刷新、不可信外链图拦截、动态加载 Mermaid）
-    │   ├── MermaidBlockView.tsx      # 独立懒加载 Mermaid v13 块（DOMParser SVG 白名单转 React 元素）
+    │   ├── MermaidBlockView.tsx      # 独立懒加载 Mermaid v13 块（DOMParser SVG 白名单转 React 元素、串行队列与 LRU 缓存、双主题图表配色）
     │   ├── ImagePaneView.tsx         # 图片单图/画廊/滑块卷帘对比（纯色底切换与 Blob URL 即时回收）
     │   ├── DiffCodePaneView.tsx      # 多文件 Unified/Split Diff 与高亮代码视图（highlightLines 自动滚动，复用 shared Diff 引擎）
     │   └── StructuredPaneView.tsx    # JSON 树 / 可排序表格 / 分级筛选日志视图
@@ -122,7 +122,9 @@ packages/builtin-plugins/src/
 
 - **Builtin 运行时**：直接消费 `ctx.llm` 执行 ReAct Tool Calling 循环。
 - **会话懒加载与分页**：`agent.getSessionView` 支持按条目边界（turn / summary / error）尾窗切片返回最新 `limitEntries` 条，配合 `agent.getSessionOlderMessages` 在用户向上滚轮/滚动或点击「加载更多」时按需向前分页。
-- **ACP 运行时（`acp-runtime.ts`）**：接入外部 ACP CLI 智能体（如 `opencode` / `agy` / `dsh`），提供跨平台命令转义（`quoteWinCmdArg`、`buildCrossPlatformSpawnSpec`）、客户端合成无审批模式 `ACP_SYNTHETIC_FULL_ACCESS_MODE_ID = 'full-access'` 与 `agy` 额度解析（`parseAgyUsageQuota`）。
+- **ACP 运行时（`acp-runtime.ts`）**：接入外部 ACP CLI 智能体（如 `opencode` / `agy` / `dsh`），提供跨平台命令转义（`quoteWinCmdArg`、`buildCrossPlatformSpawnSpec`）、客户端合成无审批模式 `ACP_SYNTHETIC_FULL_ACCESS_MODE_ID = 'full-access'`、`agy` 额度解析（`parseAgyUsageQuota`）与 OpenCode Go 额度查询/解析（`extractOpenCodeGoApiKey`、`parseOpenCodeGoUsageQuota`）。
+- **额度重置倒计时**：`@superagent/shared` 提供 `computeQuotaResetCountdown` 与 `getQuotaCountdownTickMs`，在 `ContextWindowMeter`、`AgentSettingsPanel`（使用情况页签）及移动端 `HostsTab` 统一展示动态刷新倒计时。
+- **输入框快捷键与工具按钮**：`AgentPanel` 支持 `Ctrl+N` 在当前工作区新建会话、`Ctrl+Shift+A` 按当前输入框选择快速新建 Agent 页签（校验逻辑位于 `session-switcher.ts`）；图片 / `@` / 音频按钮改用纯 token class 控制背景与悬停态。
 - **Codex 运行时（`codex-runtime.ts`）**：提供 `CODEX_MODES` 与速率限制解析（`parseCodexRateLimitsQuota`）。
 - **外部运行时桥接（`external-runtimes.ts`）**：统一工厂 `createExternalRuntimeBridge()`。
 
@@ -154,7 +156,7 @@ packages/builtin-plugins/src/
 - **瘦身存储与销毁顺序**：数据落盘至 `userdata/agent/panes/<sessionId>/`（`manifest.json` + `items/<paneId>.json` + `assets/<assetId>.<ext>`），与主对话文件解耦；`session-store.ts` 提供串行锁 `updateSessionOpenPaneCount` 并于 `extractMeta` 保冷加载保真（不触碰 `AgentSessionViewCursor`）；含软保留栈（最多 `5` 条，计入 `64 MiB` 配额）、按含扩展名保留集 GC 孤儿资产与 `paneStore.deleteSessions(memberIds)` 联动销毁（标销毁 → 清 `48ms` timer → 队列尾 `fsp.rm`）。
 - **安全与污点粘滞**：`ScopeGuard` 校验三白名单路径；图片魔数仅放行位图（拒 SVG）；Git Diff 无 shell `execFile` + `--no-ext-diff --no-textconv --` + Ref 正则；用户显式点击（`opts.userInitiated: true`）可打开受控工作区文件与刷新非污点分栏，但仍硬执行 `ScopeGuard` / 魔数 / 配额 / XSS 校验；`untrusted-trigger` 分栏单向污点粘滞，对落盘及 `restoreClosedPane` 全文剥离外链 `http(s)://` 图片（HTML 实体/平衡括号/引用块感知），不发内联 `appendDelta`，并由 `refreshSessionPane` 硬拒本地读（`UNTRUSTED_LOCAL_READ_FORBIDDEN`）；桌面 `MarkdownPaneView` 额外叠加 `urlTransform` 双保险。
 - **11 项 Host RPC 与实时事件**：`agent.openSessionPane`、`agent.openSessionFilePane`（自动识别 markdown/image/code、生成确定性 `paneId`、目录拒绝、`ENOENT` 返回 `FILE_NOT_FOUND`）、`agent.listSessionPanes`、`getSessionPane`、`readPaneAsset`（支持 `maxEdgePx` 与 `HostRuntimeDeps.resizeImageForRemote` DI）、`closeSessionPane`、`closeAllSessionPanes`、`restoreSessionPane`、`reorderSessionPanes`、`refreshSessionPane`（支持 Markdown `filePath` 刷新）、`setSessionPanePinned`；实时增量经独立事件 `agent:pane-event`（`48ms` 合并节流）推送，`emergencyStopAndCleanup()` 清理定时器，`AgentPanel` 监听 `host:rebooted` 重拉。
-- **分包与 UI 隔离**：通用 `MarkdownMessage.tsx` 不静态引入 `mermaid`；`MermaidBlockView.tsx`（Mermaid v13 纯 SVG + `DOMParser` 白名单递归映射 React 元素，动态读 `--desk-*` / `THEME_PRESETS`）仅由 `MarkdownPaneView.tsx` 懒加载，确保其余 8 类非聊天 `WindowRole`（含 `agent-settings`、`tray-popup`）零引入。`SessionPaneWorkspace` 状态按 `${sessionId}\0${paneId}` 复合键隔离同名 `paneId`，`DiffCodePaneView` 支持 `highlightLines` 自动滚动定位，支持窄窗 3 档降级、`Ctrl+\` 输入法兼容、`Ctrl+Shift+M` 最大化、`Esc` 分层退出及全关恢复入口。
+- **分包与 UI 隔离**：通用 `MarkdownMessage.tsx` 不静态引入 `mermaid`；`MermaidBlockView.tsx`（Mermaid v13 纯 SVG + `DOMParser` 白名单递归映射 React 元素，动态读 `--desk-*` / `THEME_PRESETS` 覆盖流程图与 `pie`/`xychart-beta` 等数据图表，含串行渲染队列与有界 LRU SVG 缓存）由 `ConversationStream.tsx`（Agent 输出内联渲染，含 `mmd` 别名、流式未闭合降级与「分栏」打开为 Markdown 分栏）和 `MarkdownPaneView.tsx` 共同通过 `React.lazy()` 懒加载，确保其余 8 类非聊天 `WindowRole`（含 `agent-settings`、`tray-popup`）与 `mobile-app` 零引入。`SessionPaneWorkspace` 状态按 `${sessionId}\0${paneId}` 复合键隔离同名 `paneId`，`DiffCodePaneView` 支持 `highlightLines` 自动滚动定位，支持窄窗 3 档降级、`Ctrl+\` 输入法兼容、`Ctrl+Shift+M` 最大化、`Esc` 分层退出及全关恢复入口。
 
 ### 6. 独立设置窗口（`AgentSettingsPanel.tsx` + `../settings-ui.tsx`）
 
